@@ -1,0 +1,15 @@
+config relay 'main'
+	# 开关：1 启用常驻代理，0 停用
+	option enabled '1'
+	# 云端中转应用访问基址（含平台应用前缀，不带末尾 /）
+	# 例：https://4m1upf6qkhtkw.doubaoapps.com/app/app_17m7rahgyfn
+	option cloud_url ''
+	# 设备凭证（在云端应用「设备管理」里创建设备后获取）
+	option device_key ''
+	option access_key ''
+	# 本地路由器地址（代理在本机执行，一般保持 127.0.0.1）
+	option router_url 'http://127.0.0.1'
+	# 本地请求超时（秒）
+	option router_timeout '8'
+	# 轮询长连接挂起（秒），与云端 pollHoldMs 对齐即可
+	option poll_hold '6'

@@ -1,0 +1,214 @@
+#!/bin/sh
+# OPAssistant 云端中继代理（OpenWrt / ash 实现）
+# 与云端中转应用 /api/agent 通道对接，对照参考实现：server/assets/router-relay-agent.mjs
+# 依赖：curl、jsonfilter（libubox）、base64（busybox 自带）
+#
+# 工作机制：主动连云端注册 -> 长轮询取待转发请求 -> 本机执行（curl 到路由器）-> 回传结果。
+# 路由器在 NAT 后无需公网 IP，也无需开放端口。
+
+. /lib/functions.sh
+
+AGENT_VERSION="opassistant-relay-agent/1.0.0"
+LOCK_FILE="/tmp/opassistant-relay-agent.pid"
+
+RELAY_ENABLED=1
+CLOUD_URL=""
+DEVICE_KEY=""
+ACCESS_KEY=""
+ROUTER_URL="http://127.0.0.1"
+ROUTER_TIMEOUT=8
+POLL_HOLD=6
+
+log() {
+	logger -t opassistant-relay-agent "$*"
+	echo "[opassistant-relay-agent] $*"
+}
+
+read_cfg() {
+	config_load opassistant-relay
+	config_get RELAY_ENABLED main enabled
+	config_get CLOUD_URL main cloud_url
+	config_get DEVICE_KEY main device_key
+	config_get ACCESS_KEY main access_key
+	config_get ROUTER_URL main router_url
+	config_get ROUTER_TIMEOUT main router_timeout
+	config_get POLL_HOLD main poll_hold
+
+	[ -z "$ROUTER_URL" ] && ROUTER_URL="http://127.0.0.1"
+	[ -z "$ROUTER_TIMEOUT" ] && ROUTER_TIMEOUT=8
+	[ -z "$POLL_HOLD" ] && POLL_HOLD=6
+}
+
+# 去掉末尾斜杠，补全 /api/agent 前缀
+normalize_cloud() {
+	CLOUD_URL=$(echo "$CLOUD_URL" | sed 's:/*$::')
+	case "$CLOUD_URL" in
+		*/api/agent) AGENT_BASE="$CLOUD_URL" ;;
+		*/api)       AGENT_BASE="$CLOUD_URL/agent" ;;
+		*)           AGENT_BASE="$CLOUD_URL/api/agent" ;;
+	esac
+}
+
+# post_json <endpoint> <json-body> -> 响应体写到 stdout，失败返回非 0
+post_json() {
+	endpoint="$1"
+	body="$2"
+	timeout="$3"
+	[ -z "$timeout" ] && timeout=10
+	curl -sS -m "$timeout" \
+		-H "Content-Type: application/json" \
+		-X POST \
+		-d "$body" \
+		"${AGENT_BASE}/${endpoint}"
+}
+
+esc_json() {
+	# 仅用于把文本安全嵌入 JSON 字符串（凭证、错误信息）
+	echo "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# 本机执行一次转发请求
+execute_local() {
+	req_id="$1"; method="$2"; path="$3"; req_body="$4"; body_encoding="$5"
+	cookie_hdr="$6"; content_type="$7"
+
+	target_url="${ROUTER_URL%/}${path}"
+	hdr_file="$(mktemp)"
+	body_file="$(mktemp)"
+
+	# 解码请求体（云端可能以 base64 传输）
+	if [ "$body_encoding" = "base64" ]; then
+		req_body=$(echo "$req_body" | base64 -d 2>/dev/null)
+	fi
+
+	# 组装 curl 参数
+	curl_args="-sS -m ${ROUTER_TIMEOUT} -D ${hdr_file} -o ${body_file}"
+	case "$method" in
+		GET|HEAD|DELETE)
+			;;
+		*)
+			[ -n "$content_type" ] && curl_args="$curl_args -H 'Content-Type: ${content_type}'"
+			[ -n "$cookie_hdr" ] && curl_args="$curl_args -H 'Cookie: ${cookie_hdr}'"
+			curl_args="$curl_args --data-binary @-"
+			;;
+	esac
+	[ -n "$cookie_hdr" ] && case "$method" in GET|HEAD|DELETE) curl_args="$curl_args -H 'Cookie: ${cookie_hdr}'";; esac
+
+	set +e
+	if [ "$method" = "GET" ] || [ "$method" = "HEAD" ] || [ "$method" = "DELETE" ]; then
+		http_code=$(eval curl $curl_args -w '%{http_code}' \"${target_url}\")
+	else
+		http_code=$(echo "$req_body" | eval curl $curl_args -w '%{http_code}' \"${target_url}\")
+	fi
+	curl_rc=$?
+	set -e
+
+	if [ "$curl_rc" -ne 0 ]; then
+		rm -f "$hdr_file" "$body_file"
+		return 1
+	fi
+
+	# 取响应 Content-Type
+	resp_ct=$(grep -i '^content-type:' "$hdr_file" | head -1 | sed 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//; s/\r$//')
+	[ -z "$resp_ct" ] && resp_ct="text/plain"
+
+	# 响应体转 base64（避免二进制 / 换行破坏 JSON）
+	resp_b64=$(base64 "$body_file" | tr -d '\n')
+
+	rm -f "$hdr_file" "$body_file"
+
+	# 回传成功结果
+	result=$(cat <<EOF
+{"deviceKey":"${DEVICE_KEY}","accessKey":"${ACCESS_KEY}","requestId":"${req_id}","ok":true,"statusCode":${http_code:-502},"headers":{"content-type":"$(esc_json "$resp_ct")"},"body":"${resp_b64}","bodyEncoding":"base64"}
+EOF
+)
+	post_json result "$result" 10 >/dev/null
+	return 0
+}
+
+send_error() {
+	req_id="$1"; msg="$2"
+	result=$(cat <<EOF
+{"deviceKey":"${DEVICE_KEY}","accessKey":"${ACCESS_KEY}","requestId":"${req_id}","ok":false,"error":"$(esc_json "$msg")"}
+EOF
+)
+	post_json result "$result" 10 >/dev/null || true
+}
+
+main_loop() {
+	read_cfg
+	if [ "$RELAY_ENABLED" != "1" ]; then
+		log "已在配置中停用，退出"
+		exit 0
+	fi
+	if [ -z "$CLOUD_URL" ] || [ -z "$DEVICE_KEY" ] || [ -z "$ACCESS_KEY" ]; then
+		log "缺少 cloud_url / device_key / access_key，退出"
+		exit 1
+	fi
+	normalize_cloud
+
+	# 注册
+	register_body=$(printf '{"deviceKey":"%s","accessKey":"%s","agentVersion":"%s"}' \
+		"$(esc_json "$DEVICE_KEY")" "$(esc_json "$ACCESS_KEY")" "$AGENT_VERSION")
+	registered=0
+	while [ $registered -eq 0 ]; do
+		resp=$(post_json register "$register_body" 10)
+		if [ $? -eq 0 ] && [ -n "$resp" ]; then
+			registered=1
+			log "已连接云端，设备 ${DEVICE_KEY}"
+		else
+			log "注册失败，3 秒后重试"
+			sleep 3
+		fi
+	done
+
+	# 读取服务端下发的节奏参数（缺失则用默认）
+	heartbeat_ms=$(echo "$resp" | jsonfilter -e '$.heartbeatIntervalMs' 2>/dev/null)
+	[ -z "$heartbeat_ms" ] && heartbeat_ms=5000
+	poll_timeout=$(( $(echo "$resp" | jsonfilter -e '$.pollHoldMs' 2>/dev/null || echo 6) + 10 ))
+
+	last_heartbeat=0
+
+	while true; do
+		# 心跳（按间隔，非阻塞穿插在轮询之间）
+		now=$(date +%s)
+		heartbeat_s=$(( heartbeat_ms / 1000 ))
+		[ "$heartbeat_s" -lt 1 ] && heartbeat_s=1
+		if [ $(( now - last_heartbeat )) -ge "$heartbeat_s" ]; then
+			hb_body=$(printf '{"deviceKey":"%s","accessKey":"%s"}' \
+				"$(esc_json "$DEVICE_KEY")" "$(esc_json "$ACCESS_KEY")")
+			post_json heartbeat "$hb_body" 8 >/dev/null || log "心跳失败"
+			last_heartbeat=$now
+		fi
+
+		# 长轮询
+		poll_body=$(printf '{"deviceKey":"%s","accessKey":"%s"}' \
+			"$(esc_json "$DEVICE_KEY")" "$(esc_json "$ACCESS_KEY")")
+		poll=$(post_json poll "$poll_body" "$poll_timeout") || { sleep 1; continue; }
+
+		req_id=$(echo "$poll" | jsonfilter -e '$.request.id' 2>/dev/null)
+		[ -z "$req_id" ] && continue
+
+		method=$(echo "$poll" | jsonfilter -e '$.request.method' 2>/dev/null)
+		rpath=$(echo "$poll" | jsonfilter -e '$.request.path' 2>/dev/null)
+		req_body=$(echo "$poll" | jsonfilter -e '$.request.body' 2>/dev/null)
+		body_encoding=$(echo "$poll" | jsonfilter -e '$.request.bodyEncoding' 2>/dev/null)
+		cookie_hdr=$(echo "$poll" | jsonfilter -e '$.request.headers.Cookie' 2>/dev/null)
+		content_type=$(echo "$poll" | jsonfilter -e '$.request.headers.Content-Type' 2>/dev/null)
+		[ -z "$method" ] && method="GET"
+		[ -z "$body_encoding" ] && body_encoding="utf8"
+
+		# 路径越界保护：必须以 / 开头，且不能是 //
+		case "$rpath" in
+			//*) send_error "$req_id" "非法转发路径"; continue ;;
+			/*)  ;;
+			*)   send_error "$req_id" "非法转发路径"; continue ;;
+		esac
+
+		if ! execute_local "$req_id" "$method" "$rpath" "$req_body" "$body_encoding" "$cookie_hdr" "$content_type"; then
+			send_error "$req_id" "本机执行失败"
+		fi
+	done
+}
+
+main_loop
