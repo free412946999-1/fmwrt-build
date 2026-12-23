@@ -1,0 +1,102 @@
+name: Check FanchmWrt upstream update (C301)
+
+on:
+  schedule:
+    # UTC 17:23 = 北京时间 01:23，每天检查一次上游 fanchmwrt/fanchmwrt 的 fanchmwrt-25.12.6 分支
+    - cron: '23 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: check-c301-upstream
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream & rebuild C301 if updated
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compare upstream commit with last built
+        id: cmp
+        run: |
+          set -euo pipefail
+          remote=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt.git refs/heads/fanchmwrt-25.12.6 | awk '{print $1}')
+          built=$(cat upstream-c301.txt 2>/dev/null | tr -d '[:space:]' || true)
+          echo "上游最新 commit: ${remote}"
+          echo "已编译记录: ${built:-<无记录>}"
+          if [ -z "$remote" ]; then
+            echo "::error::无法读取上游 commit"
+            exit 1
+          fi
+          if [ "$remote" = "$built" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "上游无更新，跳过。"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$remote" >> "$GITHUB_OUTPUT"
+            echo "检测到上游有新提交，准备重新编译 C301 固件。"
+          fi
+
+      - name: Trigger C301 rebuild
+        id: trigger
+        if: steps.cmp.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run build-c301.yml --repo "${{ github.repository }}" --ref main
+          echo "已触发 build-c301.yml，等待 run 创建..."
+          run_id=""
+          for i in $(seq 1 12); do
+            sleep 5
+            run_id=$(gh run list --repo "${{ github.repository }}" --workflow build-c301.yml --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId')
+            if [ -n "$run_id" ] && [ "$run_id" != "null" ]; then break; fi
+            run_id=""
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::未找到刚触发的 build-c301 run"
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "构建 run: https://github.com/${{ github.repository }}/actions/runs/$run_id"
+
+      - name: Wait for build result
+        id: wait
+        if: steps.cmp.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id="${{ steps.trigger.outputs.run_id }}"
+          conclusion=""
+          for i in $(seq 1 90); do
+            info=$(gh run view "$run_id" --repo "${{ github.repository }}" --json status,conclusion)
+            status=$(echo "$info" | jq -r .status)
+            conclusion=$(echo "$info" | jq -r .conclusion)
+            echo "[$(date -u +%H:%M:%S)] status=${status} conclusion=${conclusion}"
+            if [ "$status" = "completed" ]; then
+              break
+            fi
+            sleep 60
+          done
+          echo "conclusion=${conclusion}" >> "$GITHUB_OUTPUT"
+
+      - name: Record built upstream commit
+        if: steps.cmp.outputs.changed == 'true' && steps.wait.outputs.conclusion == 'success'
+        run: |
+          set -euo pipefail
+          sha="${{ steps.cmp.outputs.sha }}"
+          echo "$sha" > upstream-c301.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add upstream-c301.txt
+          git commit -m "chore(c301): record built upstream ${sha}"
+          git pull --rebase origin main
+          git push
