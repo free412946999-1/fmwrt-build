@@ -15,10 +15,10 @@
 
 R3G 工作流额外会把仓库根目录的 `relay-*` 扁平文件组装成 `openwrt/package/luci-app-opassistant-relay` 随固件编入，并在 `dist/` 里额外产出 `luci-app-opassistant-relay-*.apk`。
 
-**C301 工作流**是「去审计 + 全功能」版：
+**C301 工作流**是「去审计 + 精简扩展」版：
 
 - **去掉上网审计**：不编译 `luci-app-fwx-record`、`luci-app-fwx-record-whitelist`；编译前打补丁把 fwxd 的 `fwx.config` 里 `record.enable` 默认置 `0`、`rule_manager.lua` 强制 `record_enable=0`、`set_record_base` 接口强制 `enable=0`、不再安装 `/etc/config/fwx_record`；仪表盘 `Online App` 磁贴改为跳转「应用过滤」（不再 404）
-- **尽量多带路由器功能**（16MB 闪存内）：SQM 限速、mwan3 多线多拨、WireGuard、OpenVPN、ksmbd 网络共享（SMB）、ttyd 网页终端、adblock 广告过滤、nlbwmon 流量统计、无线定时开关（wifischedule）、watchcat 断网重启、udpxy（IPTV 组播转 HTTP）、p910nd（USB 打印机共享）、luci-app-commands（网页执行命令）；其余保持 FanchmWrt 默认 router 包集（含 fwx 防火墙/应用过滤/流量统计等）
+- **精简版额外功能**（只保留 4 项）：ksmbd 网络共享（SMB）、p910nd（USB 打印机共享）、wifischedule 无线定时开关、luci-app-commands（网页执行命令）；其余保持 FanchmWrt 默认 router 包集（含 fwx 防火墙/应用过滤/流量统计等）
 
 ## 目录结构
 
