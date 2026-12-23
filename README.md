@@ -27,7 +27,8 @@ R3G 工作流额外会把仓库根目录的 `relay-*` 扁平文件组装成 `ope
 ├── .github/workflows/
 │   ├── build-r1c.yml              # R1C 编译脚本（独立并发组 build-r1c）
 │   ├── build-r3g.yml              # R3G 编译脚本（独立并发组 build-r3g）
-│   └── build-c301.yml             # C301 编译脚本（独立并发组 build-c301，去审计 + 全功能）
+│   ├── build-c301.yml             # C301 编译脚本（独立并发组 build-c301，去审计 + 精简扩展）
+│   └── check-c301-upstream.yml    # C301 上游更新定时检查（每天 01:23 北京时间）
 ├── config/
 │   ├── r1c.config                 # R1C .config 种子
 │   └── feeds.conf.default         # R1C feeds
@@ -35,6 +36,7 @@ R3G 工作流额外会把仓库根目录的 `relay-*` 扁平文件组装成 `ope
 ├── feeds-r3g.conf                 # R3G feeds
 ├── c301.config                    # C301 .config 种子（去审计 + 扩展功能包）
 ├── feeds-c301.conf                # C301 feeds（锁定 commit）
+├── upstream-c301.txt              # 最近一次成功编译的 fanchmwrt-25.12.6 上游 commit
 ├── relay-Makefile                 # ↓ OPAssistant 云中转插件源码（R3G 编入固件）
 ├── relay-config-opassistant-relay
 ├── relay-initd-opassistant-relay
@@ -51,7 +53,8 @@ R3G 工作流额外会把仓库根目录的 `relay-*` 扁平文件组装成 `ope
 |---|---|
 | Build Xiaomi R1C FanchmWrt | 手动触发；或推送改动到 `.github/workflows/build-r1c.yml`、`config/**` 时自动触发 |
 | Build Xiaomi R3G FanchmWrt | 手动触发；或推送改动到 `.github/workflows/build-r3g.yml`、`r3g.config`、`feeds-r3g.conf`、`relay-*` 时自动触发 |
-| Build Qihoo C301 FanchmWrt (No-Audit Full) | 手动触发；或推送改动到 `.github/workflows/build-c301.yml`、`c301.config`、`feeds-c301.conf` 时自动触发 |
+| Build Qihoo C301 FanchmWrt (No-Audit Slim) | 手动触发；或推送改动到 `.github/workflows/build-c301.yml`、`c301.config`、`feeds-c301.conf` 时自动触发 |
+| Check FanchmWrt upstream update (C301) | 每天 UTC 17:23（北京时间 01:23）定时用 `git ls-remote` 比对 `fanchmwrt/fanchmwrt` 的 `fanchmwrt-25.12.6` 分支与 `upstream-c301.txt`；有更新则自动 `gh workflow run build-c301.yml` 重编，等到构建成功后把新 commit 写回 `upstream-c301.txt`（失败则下次重试） |
 
 > 推送 R1C / R3G / C301 的文件只会触发对应那一台（三条工作流 `paths` 互不重叠，`concurrency.group` 各自独立，不会互相取消）。
 
