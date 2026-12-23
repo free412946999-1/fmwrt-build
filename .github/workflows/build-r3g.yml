@@ -2,13 +2,6 @@ name: Build Xiaomi R3G FanchmWrt
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/build-r3g.yml"
-      - "r3g.config"
-      - "feeds-r3g.conf"
-      - "relay-*"
 
 permissions:
   contents: write
@@ -19,12 +12,25 @@ concurrency:
 
 jobs:
   build:
-    name: FanchmWrt 25.12.6 - Xiaomi Mi Router 3G (R3G)
+    name: FanchmWrt - Xiaomi Mi Router 3G (R3G)
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
       - name: Checkout build recipe
         uses: actions/checkout@v4
+
+      - name: Resolve FanchmWrt source branch
+        id: src
+        run: |
+          set -euo pipefail
+          branch=$(tr -d '[:space:]' < source-branch.txt)
+          case "$branch" in fanchmwrt-*) ;; *) echo "::error::unexpected source branch: $branch"; exit 1 ;; esac
+          version="${branch#fanchmwrt-}"
+          commit=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt.git "refs/heads/$branch" | awk '{print $1}')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "FanchmWrt source branch: $branch (OpenWrt $version) @ $commit"
 
       - name: Free disk space
         run: |
@@ -45,7 +51,7 @@ jobs:
 
       - name: Clone FanchmWrt source
         run: |
-          git clone --depth 1 -b fanchmwrt-25.12.6 --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          git clone --depth 1 -b ${{ steps.src.outputs.branch }} --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
           (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
           cp feeds-r3g.conf openwrt/feeds.conf.default
           # OPAssistant 云中转插件（仓库根目录为扁平文件，这里组装成 OpenWrt 包目录）
@@ -126,12 +132,12 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: r3g-25.12.6
-          name: FanchmWrt 25.12.6 - Xiaomi Mi Router 3G (R3G)
+          tag_name: r3g-${{ steps.src.outputs.version }}
+          name: FanchmWrt ${{ steps.src.outputs.version }} - Xiaomi Mi Router 3G (R3G)
           body: |
-            Xiaomi Mi Router 3G（R3G，MT7621A + MT7603E + MT7612E，128MB NAND / 256MB RAM）的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
+            Xiaomi Mi Router 3G（R3G，MT7621A + MT7603E + MT7612E，128MB NAND / 256MB RAM）的 FanchmWrt ${{ steps.src.outputs.version }} 固件，由 GitHub Actions 自动编译。
 
-            - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`，feeds：ImmortalWrt 25.12（luci/packages）+ openwrt routing/telephony/video + fanchmwrt-packages
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `${{ steps.src.outputs.branch }}`，feeds：ImmortalWrt 25.12（luci/packages）+ openwrt routing/telephony/video + fanchmwrt-packages
             - 目标：`ramips/mt7621`，设备 `xiaomi_mi-router-3g`（IMAGE_SIZE 124416k，NAND）
             - 插件参考 100S（G100S-17N3）：FanchmWrt fwx 全套 + fanchmwrt 主题 + OPAssistant 云中转 opassistant-relay（随固件编入）+ zerotier + filebrowser + ksmbd + samba4 + ua2f + vlmcsd + wol + upnp + openvpn + smartdns + wireguard + cpufreq + advanced-reboot + 中文语言包
             - 构建编号：#${{ github.run_number }}
