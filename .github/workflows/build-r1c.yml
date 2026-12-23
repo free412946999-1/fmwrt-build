@@ -2,11 +2,6 @@ name: Build Xiaomi R1C FanchmWrt
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/build-r1c.yml"
-      - "config/**"
 
 permissions:
   contents: write
@@ -17,12 +12,25 @@ concurrency:
 
 jobs:
   build:
-    name: FanchmWrt 25.12.6 - Xiaomi MiWiFi Mini (R1C)
+    name: FanchmWrt - Xiaomi MiWiFi Mini (R1C)
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
       - name: Checkout build recipe
         uses: actions/checkout@v4
+
+      - name: Resolve FanchmWrt source branch
+        id: src
+        run: |
+          set -euo pipefail
+          branch=$(tr -d '[:space:]' < source-branch.txt)
+          case "$branch" in fanchmwrt-*) ;; *) echo "::error::unexpected source branch: $branch"; exit 1 ;; esac
+          version="${branch#fanchmwrt-}"
+          commit=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt.git "refs/heads/$branch" | awk '{print $1}')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "FanchmWrt source branch: $branch (OpenWrt $version) @ $commit"
 
       - name: Free disk space
         run: |
@@ -43,7 +51,7 @@ jobs:
 
       - name: Clone FanchmWrt source
         run: |
-          git clone --depth 1 -b fanchmwrt-25.12.6 --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          git clone --depth 1 -b ${{ steps.src.outputs.branch }} --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
           (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
           cp config/feeds.conf.default openwrt/feeds.conf.default
 
@@ -103,12 +111,12 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: r1c-25.12.6
-          name: FanchmWrt 25.12.6 - Xiaomi MiWiFi Mini (R1C)
+          tag_name: r1c-${{ steps.src.outputs.version }}
+          name: FanchmWrt ${{ steps.src.outputs.version }} - Xiaomi MiWiFi Mini (R1C)
           body: |
-            Xiaomi MiWiFi Mini (R1C / R1CM, MT7620A + MT7612EN, 128MB RAM / 16MB Flash) 的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
+            Xiaomi MiWiFi Mini (R1C / R1CM, MT7620A + MT7612EN, 128MB RAM / 16MB Flash) 的 FanchmWrt ${{ steps.src.outputs.version }} 固件，由 GitHub Actions 自动编译。
 
-            - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `${{ steps.src.outputs.branch }}`
             - 目标：`ramips/mt7620`，设备 `xiaomi_miwifi-mini`（IMAGE_SIZE 15872k）
             - 构建编号：#${{ github.run_number }}
             - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
