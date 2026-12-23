@@ -1,4 +1,4 @@
-name: Build Qihoo C301 FanchmWrt (No-Audit Full)
+name: Build Qihoo C301 FanchmWrt (No-Audit Slim)
 
 on:
   workflow_dispatch:
@@ -147,7 +147,11 @@ jobs:
           fi
           grep -n "luci-app-fwx-record" .config || true
           echo "== 扩展功能包 =="
-          grep -E "^CONFIG_PACKAGE_(luci-app-sqm|luci-app-mwan3|luci-proto-wireguard|luci-app-openvpn|openvpn-openssl|luci-app-ksmbd|luci-app-ttyd|luci-app-adblock|luci-app-nlbwmon|luci-app-wifischedule|luci-app-watchcat|luci-app-udpxy|luci-app-p910nd|luci-app-commands)=y" .config
+          grep -E "^CONFIG_PACKAGE_(luci-app-ksmbd|luci-app-p910nd|luci-app-wifischedule|luci-app-commands)=y" .config
+          echo "== 已删除的扩展包必须未选中 =="
+          for pkg in luci-app-sqm luci-app-mwan3 luci-proto-wireguard luci-app-openvpn openvpn-openssl luci-app-ttyd luci-app-adblock luci-app-nlbwmon luci-app-watchcat luci-app-udpxy; do
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then echo "::error::${pkg} 仍被选中，精简未生效"; exit 1; fi
+          done
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp .config "$GITHUB_WORKSPACE/dist/c301.config.resolved"
 
@@ -195,13 +199,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: c301-25.12.6
-          name: FanchmWrt 25.12.6 - Qihoo 360 C301 (No-Audit / Full-Feature)
+          name: FanchmWrt 25.12.6 - Qihoo 360 C301 (No-Audit / Slim)
           body: |
             Qihoo 360 C301（360 安全路由器，AR9344 + QCA988x 5G + 2.4G ath9k，128MB RAM / 16MB Flash）的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
 
             - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`；目标：`ath79/generic`，设备 `qihoo_c301`（IMAGE_SIZE 15744k）
             - 已去掉“上网审计”功能：不编译 `luci-app-fwx-record` / `luci-app-fwx-record-whitelist`；fwxd 默认 `record.enable=0`，`rule_manager` 与 `set_record_base` 接口强制审计关闭；不再安装 `/etc/config/fwx_record`；仪表盘的“Online App”磁贴改为跳转“应用过滤”
-            - 额外功能：SQM 限速（sqm）、多线多拨 mwan3、WireGuard、OpenVPN、ksmbd 网络共享（SMB）、ttyd 网页终端、adblock 广告过滤、nlbwmon 流量统计、无线定时开关、watchcat 断网重启、udpxy（IPTV 组播转 HTTP）、p910nd（USB 打印机共享）、命令执行（luci-app-commands）
+            - 额外功能（精简版，只保留 4 项）：ksmbd 网络共享（SMB）、p910nd（USB 打印机共享）、wifischedule 无线定时开关、luci-app-commands 网页执行命令；其余扩展（SQM、mwan3、WireGuard、OpenVPN、ttyd、adblock、nlbwmon、watchcat、udpxy）已删除，保持 FanchmWrt 默认 router 包集
             - 构建编号：#${{ github.run_number }}
             - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
