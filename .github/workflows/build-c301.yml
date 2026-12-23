@@ -2,12 +2,6 @@ name: Build Qihoo C301 FanchmWrt (No-Audit Slim)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/build-c301.yml"
-      - "c301.config"
-      - "feeds-c301.conf"
 
 permissions:
   contents: write
@@ -18,12 +12,25 @@ concurrency:
 
 jobs:
   build:
-    name: FanchmWrt 25.12.6 - Qihoo 360 C301 (No-Audit)
+    name: FanchmWrt - Qihoo 360 C301 (No-Audit)
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
       - name: Checkout build recipe
         uses: actions/checkout@v4
+
+      - name: Resolve FanchmWrt source branch
+        id: src
+        run: |
+          set -euo pipefail
+          branch=$(tr -d '[:space:]' < source-branch.txt)
+          case "$branch" in fanchmwrt-*) ;; *) echo "::error::unexpected source branch: $branch"; exit 1 ;; esac
+          version="${branch#fanchmwrt-}"
+          commit=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt.git "refs/heads/$branch" | awk '{print $1}')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "FanchmWrt source branch: $branch (OpenWrt $version) @ $commit"
 
       - name: Free disk space
         run: |
@@ -44,7 +51,7 @@ jobs:
 
       - name: Clone FanchmWrt source
         run: |
-          git clone --depth 1 -b fanchmwrt-25.12.6 --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          git clone --depth 1 -b ${{ steps.src.outputs.branch }} --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
           (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
           cp feeds-c301.conf openwrt/feeds.conf.default
 
@@ -198,12 +205,12 @@ jobs:
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: c301-25.12.6
-          name: FanchmWrt 25.12.6 - Qihoo 360 C301 (No-Audit / Slim)
+          tag_name: c301-${{ steps.src.outputs.version }}
+          name: FanchmWrt ${{ steps.src.outputs.version }} - Qihoo 360 C301 (No-Audit / Slim)
           body: |
-            Qihoo 360 C301（360 安全路由器，AR9344 + QCA988x 5G + 2.4G ath9k，128MB RAM / 16MB Flash）的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
+            Qihoo 360 C301（360 安全路由器，AR9344 + QCA988x 5G + 2.4G ath9k，128MB RAM / 16MB Flash）的 FanchmWrt ${{ steps.src.outputs.version }} 固件，由 GitHub Actions 自动编译。
 
-            - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`；目标：`ath79/generic`，设备 `qihoo_c301`（IMAGE_SIZE 15744k）
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `${{ steps.src.outputs.branch }}`；目标：`ath79/generic`，设备 `qihoo_c301`（IMAGE_SIZE 15744k）
             - 已去掉“上网审计”功能：不编译 `luci-app-fwx-record` / `luci-app-fwx-record-whitelist`；fwxd 默认 `record.enable=0`，`rule_manager` 与 `set_record_base` 接口强制审计关闭；不再安装 `/etc/config/fwx_record`；仪表盘的“Online App”磁贴改为跳转“应用过滤”
             - 额外功能（精简版，只保留 4 项）：ksmbd 网络共享（SMB）、p910nd（USB 打印机共享）、wifischedule 无线定时开关、luci-app-commands 网页执行命令；其余扩展（SQM、mwan3、WireGuard、OpenVPN、ttyd、adblock、nlbwmon、watchcat、udpxy）已删除，保持 FanchmWrt 默认 router 包集
             - 构建编号：#${{ github.run_number }}
