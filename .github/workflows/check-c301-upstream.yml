@@ -9,4 +9,5 @@ jobs:
   deprecated:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Deprecated: upstream check moved to .github/workflows/check-upstream.yml"
+      - name: Notice
+        run: echo "Deprecated, upstream check moved to check-upstream.yml"
