@@ -1,0 +1,305 @@
+name: Check FanchmWrt upstream library update
+
+# 监控整个 fanchmwrt 上游库（不是 C301 专用）：
+# - fanchmwrt/fanchmwrt：自动取最新的 fanchmwrt-25.12.x 分支
+# - fanchmwrt/fanchmwrt-packages：main 分支（固件里的 fwx 插件库）
+# - destan19/zwrt-g100s-fcm：zwrt-fcm-25.12 分支（G100S-17N3 的 FanchmWrt 源码）
+# 检测到更新 -> 自动改写仓库内的分支/feeds 锁定文件并提交 -> 触发对应编译工作流 -> 全部成功后记录新状态
+on:
+  schedule:
+    # UTC 17:23 = 北京时间 01:23，每天检查一次
+    - cron: '23 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: check-upstream
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Sync FanchmWrt upstream library & rebuild
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect upstream updates
+        id: detect
+        run: |
+          set -euo pipefail
+          # 1) fanchmwrt/fanchmwrt：取版本号最大的 fanchmwrt-25.12.x 分支
+          git ls-remote --heads https://github.com/fanchmwrt/fanchmwrt.git \
+            | awk '{print $2" "$1}' | sed 's#^refs/heads/##' \
+            | grep -E '^fanchmwrt-25\.12\.[0-9]+ ' | sort -V -k1,1 | tail -n1 > /tmp/latest_branch.txt
+          latest_branch=$(awk '{print $1}' /tmp/latest_branch.txt)
+          latest_commit=$(awk '{print $2}' /tmp/latest_branch.txt)
+          # 2) fanchmwrt/fanchmwrt-packages main
+          pkg_commit=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt-packages.git refs/heads/main | awk '{print $1}')
+          # 3) G100S-17N3 源码 destan19/zwrt-g100s-fcm 的 zwrt-fcm-25.12 分支
+          g100s_commit=$(git ls-remote https://github.com/destan19/zwrt-g100s-fcm.git refs/heads/zwrt-fcm-25.12 | awk '{print $1}')
+          if [ -z "${latest_branch:-}" ] || [ -z "${latest_commit:-}" ] || [ -z "${pkg_commit:-}" ] || [ -z "${g100s_commit:-}" ]; then
+            echo "::error::无法读取上游仓库信息"; exit 1
+          fi
+          get_state() { grep "^$1=" upstream-state.txt 2>/dev/null | head -n1 | cut -d= -f2- || true; }
+          old_branch=$(get_state branch)
+          old_commit=$(get_state commit)
+          old_pkg=$(get_state packages)
+          old_g100s=$(get_state g100s)
+          echo "上游最新分支:  $latest_branch @ $latest_commit"
+          echo "packages main:  $pkg_commit"
+          echo "g100s source:   $g100s_commit"
+          echo "已记录: branch=$old_branch commit=$old_commit packages=$old_pkg g100s=$old_g100s"
+          lib_changed=false
+          if [ "$latest_branch" != "$old_branch" ] || [ "$latest_commit" != "$old_commit" ] || [ "$pkg_commit" != "$old_pkg" ]; then
+            lib_changed=true
+          fi
+          g100s_changed=false
+          if [ "$g100s_commit" != "$old_g100s" ]; then
+            g100s_changed=true
+          fi
+          {
+            echo "lib_changed=$lib_changed"
+            echo "g100s_changed=$g100s_changed"
+            echo "branch=$latest_branch"
+            echo "commit=$latest_commit"
+            echo "packages=$pkg_commit"
+            echo "g100s=$g100s_commit"
+          } >> "$GITHUB_OUTPUT"
+          echo "lib_changed=$lib_changed g100s_changed=$g100s_changed"
+
+      - name: Update library references & feeds pins, then commit
+        if: steps.detect.outputs.lib_changed == 'true' || steps.detect.outputs.g100s_changed == 'true'
+        env:
+          LIB_CHANGED: ${{ steps.detect.outputs.lib_changed }}
+          G100S_CHANGED: ${{ steps.detect.outputs.g100s_changed }}
+          NEW_BRANCH: ${{ steps.detect.outputs.branch }}
+          NEW_PKG: ${{ steps.detect.outputs.packages }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re, sys, urllib.request
+
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "fmwrt-build-updater"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  return r.read().decode()
+
+          lib_changed = os.environ["LIB_CHANGED"] == "true"
+          g100s_changed = os.environ["G100S_CHANGED"] == "true"
+          branch = os.environ["NEW_BRANCH"]
+          pkg = os.environ["NEW_PKG"]
+
+          if lib_changed:
+              # R1C / C301 用的源码分支
+              pathlib.Path("source-branch.txt").write_text(branch + "\n")
+              # 按上游该分支的 feeds.conf.default 重新生成 GitHub 镜像 feeds 并锁定 fanchmwrt-packages
+              raw = fetch(f"https://raw.githubusercontent.com/fanchmwrt/fanchmwrt/{branch}/feeds.conf.default")
+              out = []
+              for line in raw.splitlines():
+                  line = line.strip()
+                  if not line.startswith("src-git"):
+                      continue
+                  m = re.match(r"src-git\s+(\S+)\s+(\S+)", line)
+                  if not m:
+                      continue
+                  name, loc = m.group(1), m.group(2)
+                  if name == "fanchmwrt":
+                      newloc = f"https://github.com/fanchmwrt/fanchmwrt-packages.git^{pkg}"
+                  else:
+                      rev = ""
+                      if "^" in loc:
+                          loc, rev = loc.split("^", 1); rev = "^" + rev
+                      loc = loc.replace("https://git.openwrt.org/feed/", "https://github.com/openwrt/")
+                      loc = loc.replace("https://git.openwrt.org/project/", "https://github.com/openwrt/")
+                      newloc = loc + rev
+                  out.append(f"src-git {name} {newloc}")
+              if not out:
+                  sys.exit("upstream feeds.conf.default parsed 0 lines")
+              text = "\n".join(out) + "\n"
+              for f in ("config/feeds.conf.default", "feeds-c301.conf"):
+                  pathlib.Path(f).write_text(text)
+              print("== regenerated feeds pins ==")
+              print(text)
+
+          if g100s_changed:
+              try:
+                  raw = fetch("https://raw.githubusercontent.com/destan19/zwrt-g100s-fcm/zwrt-fcm-25.12/feeds.conf.default")
+                  if "src-git fanchmwrt" in raw:
+                      pathlib.Path("feeds-g100s.conf").write_text(raw)
+                      print("== refreshed feeds-g100s.conf from destan19/zwrt-g100s-fcm ==")
+                      print(raw)
+              except Exception as e:
+                  print("::warning::无法刷新 feeds-g100s.conf，沿用仓库现有版本:", e)
+          PY
+          echo "== changed files =="
+          git diff --stat || true
+          git checkout -B main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source-branch.txt config/feeds.conf.default feeds-c301.conf feeds-g100s.conf 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "库引用/feeds 无文件变化（可能只是上游分支 commit 更新），跳过 commit。"
+          else
+            git commit -m "chore(upstream): sync FanchmWrt library (branch ${NEW_BRANCH}, pkg ${NEW_PKG:0:7})"
+            git pull --rebase origin main
+            git push
+          fi
+
+      - name: Trigger rebuild workflows
+        id: trigger
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIB_CHANGED: ${{ steps.detect.outputs.lib_changed }}
+          G100S_CHANGED: ${{ steps.detect.outputs.g100s_changed }}
+        run: |
+          set -euo pipefail
+          : > /tmp/runs.txt
+          : > /tmp/wf_list.txt
+          if [ "$LIB_CHANGED" = "true" ]; then
+            echo "build-r1c.yml" >> /tmp/wf_list.txt
+            echo "build-r3g.yml" >> /tmp/wf_list.txt
+            echo "build-c301.yml" >> /tmp/wf_list.txt
+          fi
+          if [ "$G100S_CHANGED" = "true" ]; then
+            echo "build-g100s.yml" >> /tmp/wf_list.txt
+          fi
+          if [ ! -s /tmp/wf_list.txt ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "上游无更新，跳过。"
+            exit 0
+          fi
+          while read -r wf; do
+            [ -n "$wf" ] || continue
+            before=$(date +%s)
+            echo ">> gh workflow run $wf"
+            gh workflow run "$wf" --repo "${{ github.repository }}" --ref main
+            run_id=""
+            for i in $(seq 1 15); do
+              sleep 5
+              run_id=$(gh run list --repo "${{ github.repository }}" --workflow "$wf" --limit 30 \
+                --json databaseId,event,createdAt \
+                --jq "[.[] | select(.event==\"workflow_dispatch\") | select((.createdAt|fromdateiso8601) >= ${before})] | sort_by(.createdAt) | reverse | .[0].databaseId // empty" || true)
+              if [ -n "$run_id" ] && [ "$run_id" != "null" ]; then break; fi
+              run_id=""
+            done
+            if [ -z "$run_id" ]; then
+              echo "::error::未找到刚触发的 ${wf} run"
+              exit 1
+            fi
+            echo "$wf $run_id" | tee -a /tmp/runs.txt
+            echo "  run: https://github.com/${{ github.repository }}/actions/runs/$run_id"
+          done < /tmp/wf_list.txt
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for all triggered builds
+        if: steps.trigger.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 320*60 ))
+          while true; do
+            pending=0
+            : > /tmp/results.txt
+            while read -r wf run_id; do
+              [ -n "$wf" ] || continue
+              info=$(gh run view "$run_id" --repo "${{ github.repository }}" --json status,conclusion 2>/dev/null || echo '{}')
+              status=$(echo "$info" | jq -r '.status // "unknown"')
+              conclusion=$(echo "$info" | jq -r '.conclusion // ""')
+              echo "[$(date -u +%H:%M:%S)] $wf run=$run_id status=$status conclusion=$conclusion"
+              if [ "$status" = "completed" ] && [ -n "$conclusion" ]; then
+                okflag=false
+                if [ "$conclusion" = "success" ]; then okflag=true; fi
+                echo "$wf $run_id success=$okflag conclusion=$conclusion" >> /tmp/results.txt
+              else
+                pending=$((pending+1))
+              fi
+            done < /tmp/runs.txt
+            if [ "$pending" -eq 0 ]; then break; fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::等待编译超时（仍有构建在运行），未成功的下次定时检查会重试"
+              cat /tmp/results.txt || true
+              exit 1
+            fi
+            sleep 60
+          done
+          echo "== all triggered builds completed =="
+          cat /tmp/results.txt
+
+      - name: Record built upstream state
+        if: steps.trigger.outputs.changed == 'true'
+        env:
+          LIB_CHANGED: ${{ steps.detect.outputs.lib_changed }}
+          G100S_CHANGED: ${{ steps.detect.outputs.g100s_changed }}
+          NEW_BRANCH: ${{ steps.detect.outputs.branch }}
+          NEW_COMMIT: ${{ steps.detect.outputs.commit }}
+          NEW_PKG: ${{ steps.detect.outputs.packages }}
+          NEW_G100S: ${{ steps.detect.outputs.g100s }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, sys
+
+          lib_changed = os.environ["LIB_CHANGED"] == "true"
+          g100s_changed = os.environ["G100S_CHANGED"] == "true"
+          p = pathlib.Path("upstream-state.txt")
+          state = {}
+          if p.exists():
+              for line in p.read_text().splitlines():
+                  if "=" in line:
+                      k, v = line.split("=", 1); state[k.strip()] = v.strip()
+          res_path = pathlib.Path("/tmp/results.txt")
+          res = res_path.read_text() if res_path.exists() else ""
+
+          def success(wf):
+              return any(line.startswith(wf + " ") and " success=true " in line for line in res.splitlines())
+
+          changed = False
+          all_ok = True
+          if lib_changed:
+              if all(success(w) for w in ("build-r1c.yml", "build-r3g.yml", "build-c301.yml")):
+                  state["branch"] = os.environ["NEW_BRANCH"]
+                  state["commit"] = os.environ["NEW_COMMIT"]
+                  state["packages"] = os.environ["NEW_PKG"]
+                  changed = True
+                  print("R1C / R3G / C301 全部编译成功，已记录新库状态。")
+              else:
+                  all_ok = False
+                  print("::warning::R1C/R3G/C301 有构建未成功，暂不记录库状态（下次会重试）。")
+          if g100s_changed:
+              if success("build-g100s.yml"):
+                  state["g100s"] = os.environ["NEW_G100S"]
+                  changed = True
+                  print("G100S-17N3 编译成功，已记录其源码状态。")
+              else:
+                  all_ok = False
+                  print("::warning::G100S-17N3 构建未成功，暂不记录其源码状态（下次会重试）。")
+
+          ordered = ["branch", "commit", "packages", "g100s"]
+          text = "".join(f"{k}={state[k]}\n" for k in ordered if k in state)
+          print("== upstream-state.txt ==")
+          print(text)
+          p.write_text(text)
+          pathlib.Path("/tmp/state_changed.txt").write_text("true\n" if changed else "false\n")
+          pathlib.Path("/tmp/state_ok.txt").write_text("true\n" if all_ok else "false\n")
+          PY
+          if [ "$(cat /tmp/state_changed.txt)" = "true" ]; then
+            git checkout -B main
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add upstream-state.txt
+            git commit -m "chore(upstream): record built upstream state"
+            git pull --rebase origin main
+            git push
+          fi
+          if [ "$(cat /tmp/state_ok.txt)" != "true" ]; then
+            echo "::error::部分编译任务失败，已记录成功的部分；失败项将在下次定时检查重试"
+            exit 1
+          fi
