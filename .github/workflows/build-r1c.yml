@@ -1,0 +1,122 @@
+name: Build Xiaomi R1C FanchmWrt
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-r1c.yml"
+      - "config/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-r1c
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FanchmWrt 25.12.6 - Xiaomi MiWiFi Mini (R1C)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules \
+            /opt/google /opt/microsoft /usr/lib/llvm-18 /usr/local/aws-cli 2>/dev/null || true
+          sudo apt-get clean
+          echo "== after =="; df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bzip2 diffutils findutils flex bison gawk gettext git grep jq \
+            libc6-dev libelf-dev libncurses-dev libssl-dev zlib1g-dev make patch perl \
+            python3 python3-setuptools rsync swig time unzip wget xsltproc cpio bc file which
+
+      - name: Clone FanchmWrt source
+        run: |
+          git clone --depth 1 -b fanchmwrt-25.12.6 --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
+          cp config/feeds.conf.default openwrt/feeds.conf.default
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target Xiaomi MiWiFi Mini (R1C)
+        run: |
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/config/r1c.config" .config
+          make defconfig
+          grep -E "CONFIG_TARGET_ramips_mt7620_DEVICE_xiaomi_miwifi-mini|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_luci-theme-fanchmwrt" .config
+
+      - name: Download source tarballs
+        run: |
+          cd openwrt
+          make -j"$(nproc)" download > download.log 2>&1 || {
+            echo "::warning::Parallel download failed, retrying serially"
+            tail -n 30 download.log
+            make -j1 download
+          }
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Firmware build failed, last 120 log lines:"
+            tail -n 120 build.log
+            exit 1
+          }
+          tail -n 15 build.log
+          ls -lh bin/targets/ramips/mt7620/
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f openwrt/build.log ]; then cp openwrt/build.log dist/build.log; fi
+          if [ -d openwrt/bin/targets/ramips/mt7620 ]; then
+            cp openwrt/bin/targets/ramips/mt7620/*xiaomi_miwifi-mini* dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/ramips/mt7620/sha256sums dist/ 2>/dev/null || true
+          fi
+          echo "== dist =="; ls -l dist || true
+
+      - name: Upload workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmwrt-r1c-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r1c-25.12.6
+          name: FanchmWrt 25.12.6 - Xiaomi MiWiFi Mini (R1C)
+          body: |
+            Xiaomi MiWiFi Mini (R1C / R1CM, MT7620A + MT7612EN, 128MB RAM / 16MB Flash) 的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
+
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`
+            - 目标：`ramips/mt7620`，设备 `xiaomi_miwifi-mini`（IMAGE_SIZE 15872k）
+            - 构建编号：#${{ github.run_number }}
+            - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## 刷写提示
+            - 已装 Breed（`breed-mt7620-xiaomi-mini.bin`）：进 Breed Web 恢复控制台刷写，或先刷 initramfs 再在 LuCI sysupgrade。
+            - 已在 OpenWrt/FanchmWrt 系统内：LuCI → 系统 → 备份/升级 → 刷写 sysupgrade 镜像（不要勾选保留配置做跨版本升级时）。
+            - 无 Breed 的原厂/开发版：需先开启 SSH 再刷 Breed 或按 OpenWrt 官方教程操作。
+          files: |
+            dist/*xiaomi_miwifi-mini*
+            dist/sha256sums
