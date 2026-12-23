@@ -1,0 +1,163 @@
+name: Build ZTE G100S-17N3 FanchmWrt
+
+# 只用手动触发（workflow_dispatch）：推送本文件不会自动开编
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "G100S 源码分支 (destan19/zwrt-g100s-fcm)"
+        required: false
+        default: "zwrt-fcm-25.12"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-g100s
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FanchmWrt (zwrt-fcm) - ZTE ZXEN G100S-17N3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules \
+            /opt/google /opt/microsoft /usr/lib/llvm-18 /usr/local/aws-cli 2>/dev/null || true
+          sudo apt-get clean
+          echo "== after =="; df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bzip2 diffutils findutils flex bison gawk gettext git grep jq \
+            libc6-dev libelf-dev libncurses-dev libssl-dev zlib1g-dev make patch perl \
+            python3 python3-setuptools rsync swig time unzip wget xsltproc cpio bc file which
+
+      - name: Clone FanchmWrt G100S source (destan19/zwrt-g100s-fcm)
+        env:
+          SRC_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b "$SRC_BRANCH" --single-branch https://github.com/destan19/zwrt-g100s-fcm.git openwrt
+          (cd openwrt && git log -1 --format='zwrt-g100s-fcm branch '"$SRC_BRANCH"' commit: %H %ad %s' --date=iso)
+          cp feeds-g100s.conf openwrt/feeds.conf.default
+          # OPAssistant 云中转 / 云打印插件（r25 源码包，解包到 package/ 随固件编入）
+          tar xzf g100s-relay-r25.tar.gz -C openwrt/package
+          ls -l openwrt/package/luci-app-opassistant-relay
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target ZTE G100S-17N3 (zte/zx279133)
+        run: |
+          set -euo pipefail
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/g100s.config" .config
+          make defconfig
+          echo "== target =="
+          grep -E "^CONFIG_TARGET_zte(_zx279133(_DEVICE_zte_g100s-17n3)?)?=y" .config
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3=y' .config
+          echo "== key packages (必须全部选中) =="
+          for pkg in luci-theme-fanchmwrt luci-app-harbor-file luci-app-opassistant-relay \
+                     luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-dashboard-setting \
+                     luci-app-fwx-feature luci-app-fwx-mac-blacklist luci-app-fwx-macfilter \
+                     luci-app-fwx-network luci-app-fwx-record luci-app-fwx-record-whitelist \
+                     luci-app-fwx-resources luci-app-fwx-session-stat luci-app-fwx-system \
+                     luci-app-fwx-traffic-stat luci-app-fwx-user luci-app-fwx-user-record \
+                     luci-app-fwx-wireless luci-app-zte-pon luci-app-zte-sqm luci-app-zte-iptv \
+                     luci-app-advanced-reboot luci-app-cpufreq luci-app-filebrowser luci-app-ksmbd \
+                     luci-app-samba4 luci-app-openvpn luci-app-package-manager luci-app-ua2f \
+                     luci-app-uhttpd luci-app-upnp luci-app-vlmcsd luci-app-wol luci-app-zerotier \
+                     luci-app-smartdns; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+              echo "::error::${pkg} 没有被选中"
+              exit 1
+            fi
+          done
+          echo "== 已选 luci-app-fwx*: $(grep -cE '^CONFIG_PACKAGE_luci-app-fwx.*=y' .config) 个 =="
+          echo "== total packages: $(grep -cE '^CONFIG_PACKAGE_.*=y' .config) =="
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp .config "$GITHUB_WORKSPACE/dist/g100s.config.resolved"
+
+      - name: Download source tarballs
+        run: |
+          cd openwrt
+          make -j"$(nproc)" download > download.log 2>&1 || {
+            echo "::warning::Parallel download failed, retrying serially"
+            tail -n 30 download.log
+            make -j1 download
+          }
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Firmware build failed, last 120 log lines:"
+            tail -n 120 build.log
+            exit 1
+          }
+          tail -n 15 build.log
+          ls -lh bin/targets/zte/zx279133/
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f openwrt/build.log ]; then cp openwrt/build.log dist/build.log; fi
+          if [ -f openwrt/.config ]; then cp openwrt/.config dist/g100s.config.resolved; fi
+          if [ -d openwrt/bin/targets/zte/zx279133 ]; then
+            cp openwrt/bin/targets/zte/zx279133/*g100s* dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/zte/zx279133/sha256sums dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/zte/zx279133/*.manifest dist/ 2>/dev/null || true
+          fi
+          if [ -d openwrt/bin/packages ]; then
+            find openwrt/bin/packages -name 'luci-app-opassistant-relay*.apk' -exec cp {} dist/ \; 2>/dev/null || true
+          fi
+          echo "== dist =="; ls -l dist || true
+
+      - name: Upload workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmwrt-g100s-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: g100s-zwrt-fcm-25.12
+          name: FanchmWrt (zwrt-fcm-25.12) - ZTE ZXEN G100S-17N3
+          body: |
+            ZTE ZXEN G100S-17N3（ZXIC ZX279133，aarch64 Cortex-A53，464MiB 单系统 UBI 布局）的 FanchmWrt 固件，由 GitHub Actions 自动编译。
+
+            - 源码：`destan19/zwrt-g100s-fcm` 分支 `zwrt-fcm-25.12`（Heroicus ZWRT + FanchmWrt 补丁，ImmortalWrt 25.12-SNAPSHOT 基底）
+            - 目标：`zte/zx279133`，设备 `zte_g100s-17n3`（DTS `zx279133-zte-g100s-17n3`，KERNEL_SIZE 15360k，squashfs sysupgrade.bin + initramfs.itb）
+            - feeds：`feeds-g100s.conf`（immortalwrt/packages、fxfall/luci、openwrt routing/telephony、fanchmwrt-packages 均锁定 commit）
+            - 插件清单对照旧 FanchmWrt `fanchmwrt.bin`：fwx 套件（除上游已下架的 luci-app-fwx-app-record）、luci-theme-fanchmwrt、harbor-file、zte-pon / zte-sqm / zte-iptv、advanced-reboot、cpufreq、filebrowser、ksmbd、samba4、openvpn(+openvpn-openssl)、package-manager、ua2f、uhttpd、upnp、vlmcsd、wol、zerotier、smartdns(+luci-app-smartdns)、etherwake、avahi、chinadns-ng、geoview、dns2socks、ipt2socks、haproxy、bash、parted、tcping、openssh-sftp-server、中文语言包；另随固件编入 `luci-app-opassistant-relay`（r25 源码，源码包 `g100s-relay-r25.tar.gz`）
+            - 注意：蒲公英智能组网（Oray pgyvpn 3.1.0，aarch64 闭源二进制）不在 feed 内，刷机后需按 G100S 备份与刷机记录第 12.4 节手动安装/恢复
+            - 构建编号：#${{ github.run_number }}
+            - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## 刷写提示
+            - 已在 FanchmWrt/OpenWrt 系统内：LuCI → 系统 → 备份/升级 → 刷写 sysupgrade 镜像（跨版本不要保留配置），或 `sysupgrade -n openwrt-zte-zx279133-zte_g100s-17n3-squashfs-sysupgrade.bin`
+            - 刷写前请先备份当前系统（apk 包列表、/etc/config 等，见 G100S-17N3_备份与刷机记录.md）
+          files: |
+            dist/*g100s*
+            dist/luci-app-opassistant-relay*
+            dist/sha256sums
+            dist/g100s.config.resolved
