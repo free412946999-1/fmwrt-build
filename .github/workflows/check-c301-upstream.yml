@@ -10,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Notice
-        run: echo "Deprecated, upstream check moved to check-upstream.yml"
+        run: echo "Deprecated upstream check moved to check-upstream.yml"
