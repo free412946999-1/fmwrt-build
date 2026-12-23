@@ -1,0 +1,149 @@
+name: Build Xiaomi R3G FanchmWrt
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-r3g.yml"
+      - "r3g.config"
+      - "feeds-r3g.conf"
+      - "relay-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-r3g
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FanchmWrt 25.12.6 - Xiaomi Mi Router 3G (R3G)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules \
+            /opt/google /opt/microsoft /usr/lib/llvm-18 /usr/local/aws-cli 2>/dev/null || true
+          sudo apt-get clean
+          echo "== after =="; df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bzip2 diffutils findutils flex bison gawk gettext git grep jq \
+            libc6-dev libelf-dev libncurses-dev libssl-dev zlib1g-dev make patch perl \
+            python3 python3-setuptools rsync swig time unzip wget xsltproc cpio bc file which
+
+      - name: Clone FanchmWrt source
+        run: |
+          git clone --depth 1 -b fanchmwrt-25.12.6 --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
+          cp feeds-r3g.conf openwrt/feeds.conf.default
+          # OPAssistant 云中转插件（仓库根目录为扁平文件，这里组装成 OpenWrt 包目录）
+          PKG=openwrt/package/luci-app-opassistant-relay
+          rm -rf "$PKG"
+          mkdir -p "$PKG/files/etc/config" "$PKG/files/etc/init.d" "$PKG/files/usr/bin" \
+                   "$PKG/files/usr/lib/luci/controller" "$PKG/files/usr/lib/luci/model/cbi"
+          cp relay-Makefile "$PKG/Makefile"
+          cp relay-config-opassistant-relay "$PKG/files/etc/config/opassistant-relay"
+          cp relay-initd-opassistant-relay "$PKG/files/etc/init.d/opassistant-relay"
+          cp relay-bin-opassistant-relay-agent "$PKG/files/usr/bin/opassistant-relay-agent"
+          cp relay-controller-opassistant_relay.lua "$PKG/files/usr/lib/luci/controller/opassistant_relay.lua"
+          cp relay-cbi-opassistant_relay.lua "$PKG/files/usr/lib/luci/model/cbi/opassistant_relay.lua"
+          chmod 755 "$PKG/files/etc/init.d/opassistant-relay" "$PKG/files/usr/bin/opassistant-relay-agent"
+          find "$PKG" -type f
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target Xiaomi Mi Router 3G (R3G)
+        run: |
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/r3g.config" .config
+          make defconfig
+          echo "== key configs =="
+          grep -E "CONFIG_TARGET_ramips_mt7621=y|CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y|CONFIG_PACKAGE_luci-theme-fanchmwrt=y|CONFIG_PACKAGE_luci-app-opassistant-relay=y|CONFIG_PACKAGE_luci-app-zerotier=y|CONFIG_PACKAGE_luci-app-filebrowser=y|CONFIG_PACKAGE_luci-app-ksmbd=y|CONFIG_PACKAGE_luci-app-samba4=y|CONFIG_PACKAGE_luci-app-ua2f=y|CONFIG_PACKAGE_luci-app-smartdns=y|CONFIG_PACKAGE_kmod-fwx=" .config || true
+          echo "== fwx selected: $(grep -cE '^CONFIG_PACKAGE_luci-app-fwx' .config) =="
+          echo "== total packages: $(grep -cE '^CONFIG_PACKAGE_' .config) =="
+
+      - name: Download source tarballs
+        run: |
+          cd openwrt
+          make -j"$(nproc)" download > download.log 2>&1 || {
+            echo "::warning::Parallel download failed, retrying serially"
+            tail -n 30 download.log
+            make -j1 download
+          }
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Firmware build failed, last 120 log lines:"
+            tail -n 120 build.log
+            exit 1
+          }
+          tail -n 15 build.log
+          ls -lh bin/targets/ramips/mt7621/
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f openwrt/build.log ]; then cp openwrt/build.log dist/build.log; fi
+          if [ -f openwrt/.config ]; then cp openwrt/.config dist/r3g.config.resolved; fi
+          if [ -d openwrt/bin/targets/ramips/mt7621 ]; then
+            cp openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g* dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/ramips/mt7621/sha256sums dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/ramips/mt7621/*.manifest dist/ 2>/dev/null || true
+          fi
+          if [ -d openwrt/bin/packages/mipsel_24kc/luci ]; then
+            cp openwrt/bin/packages/mipsel_24kc/luci/luci-app-opassistant-relay* dist/ 2>/dev/null || true
+          fi
+          echo "== dist =="; ls -l dist || true
+
+      - name: Upload workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmwrt-r3g-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r3g-25.12.6
+          name: FanchmWrt 25.12.6 - Xiaomi Mi Router 3G (R3G)
+          body: |
+            Xiaomi Mi Router 3G（R3G，MT7621A + MT7603E + MT7612E，128MB NAND / 256MB RAM）的 FanchmWrt 25.12.6 固件，由 GitHub Actions 自动编译。
+
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `fanchmwrt-25.12.6`，feeds：ImmortalWrt 25.12（luci/packages）+ openwrt routing/telephony/video + fanchmwrt-packages
+            - 目标：`ramips/mt7621`，设备 `xiaomi_mi-router-3g`（IMAGE_SIZE 124416k，NAND）
+            - 插件参考 100S（G100S-17N3）：FanchmWrt fwx 全套 + fanchmwrt 主题 + OPAssistant 云中转 opassistant-relay（随固件编入）+ zerotier + filebrowser + ksmbd + samba4 + ua2f + vlmcsd + wol + upnp + openvpn + smartdns + wireguard + cpufreq + advanced-reboot + 中文语言包
+            - 构建编号：#${{ github.run_number }}
+            - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## 刷写提示
+            - 已在 OpenWrt / FanchmWrt 系统内：LuCI → 系统 → 备份/升级 → 刷写 sysupgrade 镜像（跨版本不要勾选保留配置）；或 `sysupgrade -n xxx-squashfs-sysupgrade.bin`
+            - 原厂固件：先按小米 R3G 教程开启 SSH（或用官方开发版/漏洞脚本），再 `mtd` 刷入或先刷 Breed 后进 Breed Web 控制台刷写
+            - 注意：本固件仅适用于 R3G 一代（NAND 128MB，设备名 xiaomi_mi-router-3g）；R3G v2 为 16MB NOR（设备名 xiaomi_mi-router-3g-v2），不通用
+            - 首次启动后默认管理地址 192.168.1.1（root / 无密码）
+          files: |
+            dist/*xiaomi_mi-router-3g*
+            dist/luci-app-opassistant-relay*
+            dist/sha256sums
+            dist/r3g.config.resolved
