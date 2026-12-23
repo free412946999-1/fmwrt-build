@@ -149,7 +149,7 @@ jobs:
           else
             git commit -m "chore(upstream): sync FanchmWrt library (branch ${NEW_BRANCH}, pkg ${NEW_PKG:0:7})"
             git pull --rebase origin main
-            git push
+            git push origin HEAD:main
           fi
 
       - name: Trigger rebuild workflows
@@ -297,7 +297,7 @@ jobs:
             git add upstream-state.txt
             git commit -m "chore(upstream): record built upstream state"
             git pull --rebase origin main
-            git push
+            git push origin HEAD:main
           fi
           if [ "$(cat /tmp/state_ok.txt)" != "true" ]; then
             echo "::error::部分编译任务失败，已记录成功的部分；失败项将在下次定时检查重试"
