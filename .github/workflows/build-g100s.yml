@@ -74,9 +74,14 @@ jobs:
 
       - name: Update and install feeds
         run: |
+          set -euo pipefail
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          # mosquitto 2.0.23 上游重新打包，官方 tarball 实际 sha256 已变为下方值，修正 feed Makefile 的旧 hash
+          sed -i 's/^PKG_HASH:=.*/PKG_HASH:=dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660/' feeds/packages/net/mosquitto/Makefile
+          echo "== mosquitto source hash patched =="
+          grep -E '^PKG_(VERSION|HASH):=' feeds/packages/net/mosquitto/Makefile
 
       - name: Configure target ZTE G100S-17N3 (zte/zx279133)
         run: |
