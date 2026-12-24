@@ -1,0 +1,244 @@
+name: Build Qihoo C301 FanchmWrt (No-Audit Slim / ART Fix)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-c301-artfix
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FanchmWrt - Qihoo 360 C301 (No-Audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Resolve FanchmWrt source branch
+        id: src
+        run: |
+          set -euo pipefail
+          branch=$(tr -d '[:space:]' < source-branch.txt)
+          case "$branch" in fanchmwrt-*) ;; *) echo "::error::unexpected source branch: $branch"; exit 1 ;; esac
+          version="${branch#fanchmwrt-}"
+          commit=$(git ls-remote https://github.com/fanchmwrt/fanchmwrt.git "refs/heads/$branch" | awk '{print $1}')
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "FanchmWrt source branch: $branch (OpenWrt $version) @ $commit"
+
+      - name: Free disk space
+        run: |
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules \
+            /opt/google /opt/microsoft /usr/lib/llvm-18 /usr/local/aws-cli 2>/dev/null || true
+          sudo apt-get clean
+          echo "== after =="; df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bzip2 diffutils findutils flex bison gawk gettext git grep jq \
+            libc6-dev libelf-dev libncurses-dev libssl-dev zlib1g-dev make patch perl \
+            python3 python3-setuptools rsync swig time unzip wget xsltproc cpio bc file which
+
+      - name: Clone FanchmWrt source
+        run: |
+          git clone --depth 1 -b ${{ steps.src.outputs.branch }} --single-branch https://github.com/fanchmwrt/fanchmwrt.git openwrt
+          (cd openwrt && git log -1 --format='FanchmWrt commit: %H %ad %s' --date=iso)
+          cp feeds-c301.conf openwrt/feeds.conf.default
+
+      - name: "Patch fwxd: 去掉上网审计（默认配置 + 强制关闭 + 去掉审计配置文件安装）"
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, sys
+
+          root = pathlib.Path("openwrt")
+
+          def must(cond, msg):
+              if not cond:
+                  sys.exit("PATCH FAILED: " + msg)
+
+          # 1) fwx 默认配置：record.enable 默认 0（关闭）
+          p = root / "package/fcm/fwxd/files/fwx.config"
+          s = p.read_text()
+          m = re.search(r"config record 'record'\n(?:\toption [^\n]*\n)*", s)
+          must(m is not None, "fwx.config: config record section not found")
+          block = m.group(0)
+          must("option enable '1'" in block, "fwx.config: record enable line changed upstream")
+          s = s.replace(block, block.replace("option enable '1'", "option enable '0'", 1), 1)
+          p.write_text(s)
+
+          # 2) rule_manager.lua：强制审计开关为 0（不再读 uci，永不打开 /proc/sys/fwx/record_enable）
+          p = root / "package/fcm/fwxd/files/rule_manager.lua"
+          s = p.read_text()
+          old = 'local current_enable = get_uci_enable("fwx", "record", "enable")'
+          must(old in s, "rule_manager.lua: current_enable anchor not found")
+          s = s.replace(old, 'local current_enable = 0 -- [no-audit patch] always disabled', 1)
+          old2 = 'local function apply_record_enable(enable)\n'
+          must(old2 in s, "rule_manager.lua: apply_record_enable not found")
+          s = s.replace(old2, old2 + '    enable = 0 -- [no-audit patch] force off\n', 1)
+          p.write_text(s)
+
+          # 3) fwxd：set_record_base 接口强制 enable = 0，任何调用都无法重新打开审计
+          p = root / "package/fcm/fwxd/src/fwx_ubus.c"
+          s = p.read_text()
+          fn = "struct json_object *fwx_api_set_record_base(struct json_object *req_obj) {"
+          idx = s.find(fn)
+          must(idx >= 0, "fwx_ubus.c: fwx_api_set_record_base not found")
+          anchor = "    if (enable < 0) enable = 0;"
+          j = s.find(anchor, idx)
+          must(j >= 0, "fwx_ubus.c: enable clamp anchor not found")
+          s = s[:j + len(anchor)] + "\n    enable = 0; /* [no-audit patch] audit disabled */" + s[j + len(anchor):]
+          p.write_text(s)
+
+          # 4) fwxd Makefile：不再安装 /etc/config/fwx_record（记录白名单配置）
+          p = root / "package/fcm/fwxd/Makefile"
+          s = p.read_text()
+          line = "\t$(INSTALL_DATA) ./files/fwx_record.config $(1)/etc/config/fwx_record\n"
+          must(line in s, "fwxd Makefile: fwx_record.config install line not found")
+          s = s.replace(line, "\t# [no-audit patch] fwx_record.config not installed\n", 1)
+          p.write_text(s)
+
+          print("fwxd no-audit patch OK")
+          PY
+          echo "== verify =="
+          grep -n -A3 "config record 'record'" openwrt/package/fcm/fwxd/files/fwx.config
+          grep -n "current_enable = 0\|enable = 0 -- \[no-audit" openwrt/package/fcm/fwxd/files/rule_manager.lua
+          grep -n "\[no-audit patch\]" openwrt/package/fcm/fwxd/src/fwx_ubus.c openwrt/package/fcm/fwxd/Makefile
+
+
+      - name: "Patch DTS: 允许写入 radiocfg（修复 ART 校准分区为空导致无无线）"
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path("openwrt/target/linux/ath79/dts/ar9344_qihoo_c301.dts")
+          s = p.read_text()
+          pat = r'(label = "radiocfg";\s*reg = <0xff0000 0x10000>;)\s*read-only;'
+          s2, n = re.subn(pat, r'\1', s, count=1, flags=re.S)
+          if n != 1:
+              sys.exit("PATCH FAILED: radiocfg read-only anchor not found")
+          p.write_text(s2)
+          print("radiocfg read-only removed OK")
+          PY
+          grep -n -A4 'label = "radiocfg"' openwrt/target/linux/ath79/dts/ar9344_qihoo_c301.dts
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: "Patch LuCI: 去掉仪表盘上指向“上网审计”页面的入口"
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          p = pathlib.Path("openwrt/feeds/fanchmwrt/luci-app-fwx-dashboard/luasrc/view/fwx_dashboard/dashboard.htm")
+          if not p.exists():
+              sys.exit("PATCH FAILED: dashboard.htm not found")
+          s = p.read_text()
+          old = "admin/fwx_internet_record/base_setting"
+          if old not in s:
+              sys.exit("PATCH FAILED: audit link anchor not found in dashboard.htm")
+          # “Online App”磁贴原本跳转已删除的上网审计页，改为跳到“应用过滤”页
+          s = s.replace(old, "admin/fwx_parental_control/appfilter")
+          p.write_text(s)
+          print("dashboard link patch OK")
+          PY
+          grep -n "fwx_parental_control/appfilter\|fwx_internet_record" openwrt/feeds/fanchmwrt/luci-app-fwx-dashboard/luasrc/view/fwx_dashboard/dashboard.htm || true
+
+      - name: Configure target Qihoo 360 C301 (ath79/generic)
+        run: |
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/c301.config" .config
+          make defconfig
+          grep -E "CONFIG_TARGET_ath79_generic_DEVICE_qihoo_c301|CONFIG_TARGET_PROFILE|CONFIG_PACKAGE_luci-theme-fanchmwrt" .config
+          echo "== 审计包必须未选中 =="
+          if grep -q "^CONFIG_PACKAGE_luci-app-fwx-record=y" .config; then
+            echo "::error::luci-app-fwx-record 仍被选中，审计未去掉"; exit 1
+          fi
+          if grep -q "^CONFIG_PACKAGE_luci-app-fwx-record-whitelist=y" .config; then
+            echo "::error::luci-app-fwx-record-whitelist 仍被选中，审计未去掉"; exit 1
+          fi
+          grep -n "luci-app-fwx-record" .config || true
+          echo "== 扩展功能包 =="
+          grep -E "^CONFIG_PACKAGE_(luci-app-ksmbd|luci-app-p910nd|luci-app-wifischedule|luci-app-commands)=y" .config
+          echo "== 已删除的扩展包必须未选中 =="
+          for pkg in luci-app-sqm luci-app-mwan3 luci-proto-wireguard luci-app-openvpn openvpn-openssl luci-app-ttyd luci-app-adblock luci-app-nlbwmon luci-app-watchcat luci-app-udpxy; do
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then echo "::error::${pkg} 仍被选中，精简未生效"; exit 1; fi
+          done
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp .config "$GITHUB_WORKSPACE/dist/c301.config.resolved"
+
+      - name: Download source tarballs
+        run: |
+          cd openwrt
+          make -j"$(nproc)" download > download.log 2>&1 || {
+            echo "::warning::Parallel download failed, retrying serially"
+            tail -n 30 download.log
+            make -j1 download
+          }
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Firmware build failed, last 120 log lines:"
+            tail -n 120 build.log
+            exit 1
+          }
+          tail -n 15 build.log
+          ls -lh bin/targets/ath79/generic/
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f openwrt/build.log ]; then cp openwrt/build.log dist/build.log; fi
+          if [ -d openwrt/bin/targets/ath79/generic ]; then
+            cp openwrt/bin/targets/ath79/generic/*qihoo_c301* dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/ath79/generic/sha256sums dist/ 2>/dev/null || true
+          fi
+          echo "== dist =="; ls -l dist || true
+
+      - name: Upload workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmwrt-c301-artfix-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: c301-artfix-${{ steps.src.outputs.version }}
+          name: FanchmWrt ${{ steps.src.outputs.version }} - Qihoo 360 C301 (No-Audit / Slim / ART Fix)
+          body: |
+            Qihoo 360 C301（360 安全路由器，AR9344 + QCA988x 5G + 2.4G ath9k，128MB RAM / 16MB Flash）的 FanchmWrt ${{ steps.src.outputs.version }} 固件，由 GitHub Actions 自动编译。
+
+            - 源码：`fanchmwrt/fanchmwrt` 分支 `${{ steps.src.outputs.branch }}`；目标：`ath79/generic`，设备 `qihoo_c301`（IMAGE_SIZE 15744k）
+            - 已去掉“上网审计”功能：不编译 `luci-app-fwx-record` / `luci-app-fwx-record-whitelist`；fwxd 默认 `record.enable=0`，`rule_manager` 与 `set_record_base` 接口强制审计关闭；不再安装 `/etc/config/fwx_record`；仪表盘的“Online App”磁贴改为跳转“应用过滤”
+            - 额外功能（精简版，只保留 4 项）：ksmbd 网络共享（SMB）、p910nd（USB 打印机共享）、wifischedule 无线定时开关、luci-app-commands 网页执行命令；其余扩展（SQM、mwan3、WireGuard、OpenVPN、ttyd、adblock、nlbwmon、watchcat、udpxy）已删除，保持 FanchmWrt 默认 router 包集
+
+            - 修复：移除 `radiocfg` 分区的 `read-only` 限制，刷入后可将 ART 校准数据写回 mtd10，恢复 2.4G ath9k 与 5G ath10k 无线
+            - 构建编号：#${{ github.run_number }}
+            - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## 刷写提示
+            - 原厂 360 固件：进原厂 Web 管理页使用 factory 镜像刷写（seama 签名 `wrgac26_qihoo360_360rg`），或先刷 initramfs。
+            - 已在 OpenWrt/FanchmWrt 系统内：LuCI → 系统 → 备份/升级 → 刷写 sysupgrade 镜像。
+            - 跨版本切换（原厂 → FanchmWrt）不要勾选“保留配置”。
+          files: |
+            dist/*qihoo_c301*
+            dist/sha256sums
+            dist/c301.config.resolved
