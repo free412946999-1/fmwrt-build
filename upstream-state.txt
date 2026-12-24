@@ -1,4 +1,4 @@
 branch=fanchmwrt-25.12.7
-commit=78839b65540f5c3cbeb729e3ced8ffc44c935b40
-packages=c114d7ceef7a0910a88f8b27406442b5a419df46
+commit=d293361eba8e7e35ec596404bf895fdcb9b2d2fc
+packages=0b0d9a1df40c8f5df4bcb4a91f3c1048ab773e5d
 g100s=cfb3e4bd1c9920f69ee1f261b86f5e8e9928036a
