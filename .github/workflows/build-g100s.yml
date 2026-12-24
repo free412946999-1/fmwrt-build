@@ -55,6 +55,23 @@ jobs:
           tar xzf g100s-relay-r25.tar.gz -C openwrt/package
           ls -l openwrt/package/luci-app-opassistant-relay
 
+      - name: Sync FanchmWrt 25.12.7 core packages (fwx/fwxd/theme/qosd/urlfilterd)
+        run: |
+          set -euo pipefail
+          FM_WRT_BRANCH=fanchmwrt-25.12.7
+          git clone --depth 1 -b "$FM_WRT_BRANCH" --filter=blob:none --sparse https://github.com/fanchmwrt/fanchmwrt.git /tmp/fmwrt-upstream
+          git -C /tmp/fmwrt-upstream sparse-checkout set \
+            package/fcm/fwx package/fcm/fwxd package/fcm/luci-theme-fanchmwrt \
+            package/fcm/qosd package/fcm/urlfilterd
+          for p in fwx fwxd luci-theme-fanchmwrt qosd urlfilterd; do
+            rm -rf "openwrt/package/fcm/$p"
+            cp -a "/tmp/fmwrt-upstream/package/fcm/$p" "openwrt/package/fcm/$p"
+          done
+          echo "== synced from $FM_WRT_BRANCH =="
+          grep -m1 'FWX_VERSION' openwrt/package/fcm/fwx/src/fwx.h
+          grep -m1 'PKG_VERSION' openwrt/package/fcm/fwxd/Makefile
+          ls -d openwrt/package/fcm/qosd openwrt/package/fcm/urlfilterd
+
       - name: Update and install feeds
         run: |
           cd openwrt
@@ -77,7 +94,9 @@ jobs:
                      luci-app-fwx-network luci-app-fwx-record luci-app-fwx-record-whitelist \
                      luci-app-fwx-resources luci-app-fwx-session-stat luci-app-fwx-system \
                      luci-app-fwx-traffic-stat luci-app-fwx-user luci-app-fwx-user-record \
-                     luci-app-fwx-wireless luci-app-zte-pon luci-app-zte-sqm luci-app-zte-iptv \
+                     luci-app-fwx-wireless luci-app-fwx-qos luci-app-fwx-urlfilter luci-app-fwx-topology \
+                     qosd urlfilterd kmod-fwx-urlfilter \
+                     luci-app-zte-pon luci-app-zte-sqm luci-app-zte-iptv \
                      luci-app-advanced-reboot luci-app-cpufreq luci-app-filebrowser luci-app-ksmbd \
                      luci-app-samba4 luci-app-openvpn luci-app-package-manager luci-app-ua2f \
                      luci-app-uhttpd luci-app-upnp luci-app-vlmcsd luci-app-wol luci-app-zerotier \
