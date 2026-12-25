@@ -93,7 +93,7 @@ jobs:
           grep -E "^CONFIG_TARGET_zte(_zx279133(_DEVICE_zte_g100s-17n3)?)?=y" .config
           grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_g100s-17n3=y' .config
           echo "== key packages (必须全部选中) =="
-          for pkg in luci-theme-fanchmwrt luci-app-harbor-file luci-app-opassistant-relay \
+          for pkg in luci-theme-fanchmwrt luci-app-opassistant-relay \
                      luci-app-fwx-appfilter luci-app-fwx-dashboard luci-app-fwx-dashboard-setting \
                      luci-app-fwx-feature luci-app-fwx-mac-blacklist luci-app-fwx-macfilter \
                      luci-app-fwx-network luci-app-fwx-record luci-app-fwx-record-whitelist \
@@ -172,7 +172,7 @@ jobs:
             - 源码：`destan19/zwrt-g100s-fcm` 分支 `zwrt-fcm-25.12`（Heroicus ZWRT + FanchmWrt 补丁，ImmortalWrt 25.12-SNAPSHOT 基底）
             - 目标：`zte/zx279133`，设备 `zte_g100s-17n3`（DTS `zx279133-zte-g100s-17n3`，KERNEL_SIZE 15360k，squashfs sysupgrade.bin + initramfs.itb）
             - feeds：`feeds-g100s.conf`（immortalwrt/packages、fxfall/luci、openwrt routing/telephony、fanchmwrt-packages 均锁定 commit）
-            - 插件清单对照旧 FanchmWrt `fanchmwrt.bin`：fwx 套件（除上游已下架的 luci-app-fwx-app-record）、luci-theme-fanchmwrt、harbor-file、zte-pon / zte-sqm / zte-iptv、advanced-reboot、cpufreq、filebrowser、ksmbd、samba4、openvpn(+openvpn-openssl)、package-manager、ua2f、uhttpd、upnp、vlmcsd、wol、zerotier、smartdns(+luci-app-smartdns)、etherwake、avahi、chinadns-ng、geoview、dns2socks、ipt2socks、haproxy、bash、parted、tcping、openssh-sftp-server、中文语言包；另随固件编入 `luci-app-opassistant-relay`（r25 源码，源码包 `g100s-relay-r25.tar.gz`）
+            - 插件清单对照旧 FanchmWrt `fanchmwrt.bin`：fwx 套件（除上游已下架的 luci-app-fwx-app-record、luci-app-harbor-file）、luci-theme-fanchmwrt、zte-pon / zte-sqm / zte-iptv、advanced-reboot、cpufreq、filebrowser、ksmbd、samba4、openvpn(+openvpn-openssl)、package-manager、ua2f、uhttpd、upnp、vlmcsd、wol、zerotier、smartdns(+luci-app-smartdns)、etherwake、avahi、chinadns-ng、geoview、dns2socks、ipt2socks、haproxy、bash、parted、tcping、openssh-sftp-server、中文语言包；另随固件编入 `luci-app-opassistant-relay`（r25 源码，源码包 `g100s-relay-r25.tar.gz`）
             - 注意：蒲公英智能组网（Oray pgyvpn 3.1.0，aarch64 闭源二进制）不在 feed 内，刷机后需按 G100S 备份与刷机记录第 12.4 节手动安装/恢复
             - 构建编号：#${{ github.run_number }}
             - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
