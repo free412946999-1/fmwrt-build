@@ -184,4 +184,3 @@ jobs:
             dist/*g100s*
             dist/luci-app-opassistant-relay*
             dist/sha256sums
-            dist/g100s.config.resolved
