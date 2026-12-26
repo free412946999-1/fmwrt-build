@@ -1,4 +1,4 @@
-name: Build Qihoo C301 FanchmWrt (No-Audit Slim / ART Fix)
+name: Build Qihoo C301 FanchmWrt (No-Audit Slim / Wireless Fix / OPAssistant Relay)
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    name: FanchmWrt - Qihoo 360 C301 (No-Audit)
+    name: FanchmWrt - Qihoo 360 C301 (No-Audit / Wireless Fix / Relay)
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
@@ -130,6 +130,36 @@ jobs:
           PY
           grep -n -A4 'label = "radiocfg"' openwrt/target/linux/ath79/dts/ar9344_qihoo_c301.dts
 
+      - name: "Inject C301 无线修复文件（双频默认配置 / c301-art 工具 / 开机自检 / 内置 ART）"
+        run: |
+          set -euo pipefail
+          mkdir -p openwrt/files
+          cp -a "$GITHUB_WORKSPACE/c301-files/." openwrt/files/
+          chmod +x openwrt/files/usr/sbin/c301-art openwrt/files/etc/init.d/c301-artfix
+          if [ -f "$GITHUB_WORKSPACE/c301-art.bin.b64" ]; then
+            mkdir -p openwrt/files/etc/c301
+            base64 -d "$GITHUB_WORKSPACE/c301-art.bin.b64" > openwrt/files/etc/c301/art.bin
+            sz=$(stat -c%s openwrt/files/etc/c301/art.bin)
+            sha=$(sha256sum openwrt/files/etc/c301/art.bin | cut -d' ' -f1)
+            echo "内置 ART: ${sz} 字节 sha256=$sha"
+            [ "$sz" = "65536" ] || { echo "::error::内置 ART 大小不是 65536"; exit 1; }
+          else
+            echo "::warning::未提供 c301-art.bin.b64，固件只带检测/手工恢复工具"
+          fi
+          echo "== injected files =="
+          find openwrt/files -type f | sort
+
+      - name: "Install OPAssistant 中继插件（luci-app-opassistant-relay r25，随固件编入）"
+        run: |
+          set -euo pipefail
+          tar xzf g100s-relay-r25.tar.gz -C openwrt/package
+          ls -l openwrt/package/luci-app-opassistant-relay
+          grep -m1 'PKG_VERSION' openwrt/package/luci-app-opassistant-relay/Makefile
+          grep -m1 'PKG_RELEASE' openwrt/package/luci-app-opassistant-relay/Makefile
+          test -f openwrt/package/luci-app-opassistant-relay/files/usr/bin/opassistant-relay-agent
+          test -f openwrt/package/luci-app-opassistant-relay/files/etc/init.d/opassistant-relay
+          echo "relay 插件源码就位 OK"
+
       - name: Update and install feeds
         run: |
           cd openwrt
@@ -171,6 +201,10 @@ jobs:
           grep -n "luci-app-fwx-record" .config || true
           echo "== 扩展功能包 =="
           grep -E "^CONFIG_PACKAGE_(luci-app-ksmbd|luci-app-p910nd|luci-app-wifischedule|luci-app-commands)=y" .config
+          echo "== 无线修复 + 中继插件必须选中 =="
+          for pkg in mtd curl jsonfilter luci-app-opassistant-relay; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then echo "::error::${pkg} 没有被选中"; exit 1; fi
+          done
           echo "== 已删除的扩展包必须未选中 =="
           for pkg in luci-app-sqm luci-app-mwan3 luci-proto-wireguard luci-app-openvpn openvpn-openssl luci-app-ttyd luci-app-adblock luci-app-nlbwmon luci-app-watchcat luci-app-udpxy; do
             if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then echo "::error::${pkg} 仍被选中，精简未生效"; exit 1; fi
@@ -198,6 +232,55 @@ jobs:
           tail -n 15 build.log
           ls -lh bin/targets/ath79/generic/
 
+      - name: "Verify image: 无线修复文件 + 中继插件 + 体积上限"
+        run: |
+          set -euo pipefail
+          D=openwrt/bin/targets/ath79/generic
+          LIMIT=16121856
+          for f in "$D"/*qihoo_c301*factory.bin "$D"/*qihoo_c301*sysupgrade.bin; do
+            sz=$(stat -c%s "$f"); echo "$(basename "$f") = $sz B"
+            [ "$sz" -le "$LIMIT" ] || { echo "::error::$f 超过 $LIMIT"; exit 1; }
+          done
+          grep -q 'wrgac26_qihoo360_360rg' "$D"/*qihoo_c301*factory.bin || { echo "::error::seama 头缺失，工厂镜像不可被原厂 Web 接受"; exit 1; }
+          python3 - "$D" <<'PY'
+          import sys, pathlib, subprocess, tempfile, hashlib
+          d = pathlib.Path(sys.argv[1])
+          img = sorted(d.glob('*qihoo_c301*factory.bin'))[0].read_bytes()
+          off = img.find(b'hsqs')
+          print('squashfs offset', hex(off))
+          tmp = pathlib.Path(tempfile.mkdtemp())
+          (tmp / 'root.sqfs').write_bytes(img[off:])
+          out = tmp / 'root'
+          subprocess.run(['openwrt/staging_dir/host/bin/unsquashfs4', '-n', '-f', '-d', str(out), str(tmp / 'root.sqfs')],
+                         capture_output=True, text=True, check=True)
+          checks = [
+              'etc/config/wireless',
+              'etc/init.d/c301-artfix',
+              'usr/sbin/c301-art',
+              'etc/c301/art.bin',
+              'etc/init.d/opassistant-relay',
+              'usr/bin/opassistant-relay-agent',
+          ]
+          bad = [c for c in checks if not (out / c).exists()]
+          for c in checks:
+              print(('OK  ' if (out / c).exists() else 'MISS'), c)
+          art = out / 'etc/c301/art.bin'
+          if art.exists():
+              h = hashlib.sha256(art.read_bytes()).hexdigest()
+              print('art.bin sha256', h)
+              if h != 'a2d8a5b7109b2a54e1098712b9f82c6719b1d9c46f260845cde8fdf88a8da4cd':
+                  bad.append('art.bin sha256 mismatch')
+          wl = (out / 'etc/config/wireless').read_text()
+          for k in ('FanchmWrt', 'FanchmWrt_5G', '18100000.wmac', 'pci0000:00/0000:00:00.0', 'psk2'):
+              ok = k in wl
+              print(('OK  ' if ok else 'MISS'), 'wireless:', k)
+              if not ok:
+                  bad.append('wireless:' + k)
+          if bad:
+              sys.exit('IMAGE CHECK FAILED: ' + ', '.join(bad))
+          print('IMAGE CHECK PASSED')
+          PY
+
       - name: Collect output
         if: always()
         run: |
@@ -207,6 +290,7 @@ jobs:
             cp openwrt/bin/targets/ath79/generic/*qihoo_c301* dist/ 2>/dev/null || true
             cp openwrt/bin/targets/ath79/generic/sha256sums dist/ 2>/dev/null || true
           fi
+          find openwrt/bin/packages -name 'luci-app-opassistant-relay*.apk' -exec cp {} dist/ \; 2>/dev/null || true
           echo "== dist =="; ls -l dist || true
 
       - name: Upload workflow artifact
@@ -222,7 +306,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: c301-artfix-${{ steps.src.outputs.version }}
-          name: FanchmWrt ${{ steps.src.outputs.version }} - Qihoo 360 C301 (No-Audit / Slim / ART Fix)
+          name: FanchmWrt ${{ steps.src.outputs.version }} - Qihoo 360 C301 (No-Audit / Wireless Fix / Relay)
           body: |
             Qihoo 360 C301（360 安全路由器，AR9344 + QCA988x 5G + 2.4G ath9k，128MB RAM / 16MB Flash）的 FanchmWrt ${{ steps.src.outputs.version }} 固件，由 GitHub Actions 自动编译。
 
@@ -234,6 +318,18 @@ jobs:
             - 构建编号：#${{ github.run_number }}
             - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
+            ## 无线修复（本次固化内容）
+            360 C301 刷机后“无无线”的根因：`radiocfg`(ART, mtd10, 64K) 被清成全 0xFF，ath9k 拿不到 2.4G eeprom(@0x1000)、ath10k(QCA9882) 拿不到校准(@0x5000)，且 25.12 的 DTS 把该分区标为 `read-only`，`mtd write` 直接失败。本固件把修复全部固化：
+            - DTS 去掉 `radiocfg` 的 `read-only` → 内核层面允许回写 ART（不再需要 artunlock 内核模块）
+            - 内置 `/etc/config/wireless`：2.4G `FanchmWrt`（ch11 / HT20 / country AU）+ 5G `FanchmWrt_5G`（ch36 / VHT80 / country AU），WPA2 密码 `fanchmwrt123`，桥接 lan
+            - 内置 `/etc/c301/art.bin`（64K ART，sha256 `a2d8a5b7…`）与维护工具 `/usr/sbin/c301-art`（`status` / `backup` / `restore` / `fix`）
+            - 开机自检 `/etc/init.d/c301-artfix`（START=18，早于 network/wifi）：分区为空(全 0xFF)时自动 `mtd write` 写回 art.bin → 重载 ath9k/ath10k → `wifi reload`；ART 有效时绝不覆盖
+            - 手工排查：`c301-art status`（含 0x1000/0x5000 校准头）、`c301-art backup /tmp/art.bin`、`c301-art restore /tmp/art.bin`、`c301-art fix`
+
+            ## OPAssistant 云端中继插件（随固件编入）
+            - 编入 `luci-app-opassistant-relay` r25（纯 shell + curl + jsonfilter），菜单：网络 → OPAssistant 中继
+            - 路由器主动连云端中转，无公网 IP / 无需端口映射即可被手机 APP 远程管理；首次在插件页填云端地址与设备密钥
+
             ## 刷写提示
             - 原厂 360 固件：进原厂 Web 管理页使用 factory 镜像刷写（seama 签名 `wrgac26_qihoo360_360rg`），或先刷 initramfs。
             - 已在 OpenWrt/FanchmWrt 系统内：LuCI → 系统 → 备份/升级 → 刷写 sysupgrade 镜像。
@@ -242,3 +338,4 @@ jobs:
             dist/*qihoo_c301*
             dist/sha256sums
             dist/c301.config.resolved
+            dist/luci-app-opassistant-relay*

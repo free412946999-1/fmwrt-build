@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# 360 C301 开机自检：radiocfg(ART) 为空(全 0xFF) 时自动写回内置 art.bin 并重载无线驱动
+# 说明：本固件已在 DTS 去掉 radiocfg 的 read-only，因此可以直接 mtd write
+START=18
+STOP=99
+
+ART=/etc/c301/art.bin
+MTD_NAME=radiocfg
+BLANK_SHA=71189f7fb6aed638640078fba3a35fda6c39c8962e74dcc75935aac948da9063
+
+log() { logger -t c301-artfix "$*"; echo "c301-artfix: $*"; }
+
+mtd_idx() { awk -v n="$MTD_NAME" '$0 ~ ("\"" n "\"") {gsub(":","",$1); print $1}' /proc/mtd; }
+
+boot() { start; }
+
+start() {
+	local dev="/dev/$(mtd_idx)"
+	local sha
+	[ -n "$(mtd_idx)" ] || { log "没有 $MTD_NAME 分区，跳过"; return 0; }
+	[ -e "$dev" ] || { log "$dev 不存在，跳过"; return 0; }
+	sha=$(sha256sum "$dev" | cut -d' ' -f1)
+	[ "$sha" = "$BLANK_SHA" ] || { log "ART 正常($sha)，无需修复"; return 0; }
+	log "ART 为空(全 0xFF)，开始修复"
+	if [ ! -f "$ART" ]; then
+		log "缺少 $ART，无法自动修复；可用 c301-art restore <备份文件> 手工恢复"
+		return 0
+	fi
+	if ! mtd write "$ART" "$MTD_NAME"; then
+		log "写入失败（分区仍只读？）"
+		return 1
+	fi
+	sync
+	log "写入完成：$(sha256sum "$dev" | cut -d' ' -f1)"
+	# 若无线驱动已加载（说明本次开机 probe 失败过），卸载后重新加载让 nvmem 重新读 ART
+	for m in ath10k_pci ath10k_core ath9k ath9k_common ath9k_hw; do
+		grep -q "^$m " /proc/modules && rmmod "$m" 2>/dev/null
+	done
+	modprobe ath9k 2>/dev/null
+	modprobe ath10k_pci 2>/dev/null
+	sleep 3
+	log "无线接口：$(iw dev 2>/dev/null | grep -c Interface) 个"
+	/etc/init.d/wifi reload 2>/dev/null
+}

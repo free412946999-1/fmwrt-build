@@ -1,0 +1,55 @@
+#!/bin/sh
+# 360 C301 (qihoo_c301) ART / radiocfg 维护工具
+# ART = 射频校准分区 mtd10(radiocfg, 64K)：0x1000 起 ath9k eeprom，0x5000 起 ath10k(QCA988x) cal
+MTD_NAME=radiocfg
+BLANK_SHA=71189f7fb6aed638640078fba3a35fda6c39c8962e74dcc75935aac948da9063
+BUNDLED=/etc/c301/art.bin
+
+mtd_idx() { awk -v n="$MTD_NAME" '$0 ~ ("\"" n "\"") {gsub(":","",$1); print $1}' /proc/mtd; }
+dev_path() { echo "/dev/$(mtd_idx)"; }
+art_sha() { sha256sum "$(dev_path)" 2>/dev/null | cut -d' ' -f1; }
+is_blank() { [ "$(art_sha)" = "$BLANK_SHA" ]; }
+
+status() {
+	local d; d=$(dev_path)
+	echo "分区   : $MTD_NAME ($d)"
+	[ -e "$d" ] || { echo "状态   : 分区不存在"; return 1; }
+	echo "大小   : $(cat /sys/class/mtd/$(basename "$d")/size 2>/dev/null) 字节"
+	echo "sha256 : $(art_sha)"
+	if is_blank; then echo "状态   : 空(全 0xFF) —— 无线无法工作，需要写回 ART"; return 0; fi
+	echo "状态   : 有数据"
+	echo "2.4G eeprom @0x1000:"; dd if="$d" bs=1 skip=4096 count=8 2>/dev/null | hexdump -C | head -1
+	echo "5G   cal    @0x5000:"; dd if="$d" bs=1 skip=20480 count=8 2>/dev/null | hexdump -C | head -1
+}
+
+reload_radio() {
+	sync
+	for m in ath10k_pci ath10k_core ath9k ath9k_common ath9k_hw; do
+		grep -q "^$m " /proc/modules && rmmod "$m" 2>/dev/null
+	done
+	modprobe ath9k 2>/dev/null
+	modprobe ath10k_pci 2>/dev/null
+	sleep 3
+	/etc/init.d/wifi reload 2>/dev/null || wifi reload 2>/dev/null
+}
+
+write_art() {
+	local src="$1"
+	[ -f "$src" ] || { echo "找不到 $src"; return 1; }
+	[ "$(stat -c%s "$src")" = "65536" ] || { echo "$src 大小不是 65536 字节"; return 1; }
+	echo "写入 $src -> $MTD_NAME ..."
+	mtd write "$src" "$MTD_NAME" || { echo "写入失败（分区只读？需要 DTS 去掉 read-only 或用 artunlock 解锁）"; return 1; }
+	sync
+	echo "写后 sha256: $(art_sha)"
+	reload_radio
+}
+
+case "$1" in
+	status)  status ;;
+	backup)  [ -n "$2" ] || { echo "用法: c301-art backup <文件>"; exit 1; }
+	         dd if="$(dev_path)" of="$2" bs=64k 2>/dev/null && echo "已备份到 $2 ($(stat -c%s "$2") 字节, sha256 $(sha256sum "$2" | cut -d' ' -f1))" ;;
+	restore) [ -n "$2" ] || { echo "用法: c301-art restore <文件>"; exit 1; }
+	         write_art "$2" ;;
+	fix)     if is_blank; then write_art "$BUNDLED"; else echo "ART 已有效，不覆盖（如确需覆盖请用 restore）"; fi ;;
+	*)       echo "用法: c301-art status|backup <文件>|restore <文件>|fix" ;;
+esac
