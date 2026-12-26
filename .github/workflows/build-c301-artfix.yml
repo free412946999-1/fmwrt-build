@@ -242,17 +242,12 @@ jobs:
             [ "$sz" -le "$LIMIT" ] || { echo "::error::$f 超过 $LIMIT"; exit 1; }
           done
           grep -q 'wrgac26_qihoo360_360rg' "$D"/*qihoo_c301*factory.bin || { echo "::error::seama 头缺失，工厂镜像不可被原厂 Web 接受"; exit 1; }
-          python3 - "$D" <<'PY'
-          import sys, pathlib, subprocess, tempfile, hashlib
-          d = pathlib.Path(sys.argv[1])
-          img = sorted(d.glob('*qihoo_c301*factory.bin'))[0].read_bytes()
-          off = img.find(b'hsqs')
-          print('squashfs offset', hex(off))
-          tmp = pathlib.Path(tempfile.mkdtemp())
-          (tmp / 'root.sqfs').write_bytes(img[off:])
-          out = tmp / 'root'
-          subprocess.run(['openwrt/staging_dir/host/bin/unsquashfs4', '-n', '-f', '-d', str(out), str(tmp / 'root.sqfs')],
-                         capture_output=True, text=True, check=True)
+          ROOT=$(ls -d openwrt/build_dir/target-*/root-ath79 | head -1)
+          echo "rootfs 树: $ROOT"
+          python3 - "$ROOT" "$D" <<'PY'
+          import sys, pathlib, hashlib
+          root = pathlib.Path(sys.argv[1])
+          d = pathlib.Path(sys.argv[2])
           checks = [
               'etc/config/wireless',
               'etc/init.d/c301-artfix',
@@ -261,21 +256,34 @@ jobs:
               'etc/init.d/opassistant-relay',
               'usr/bin/opassistant-relay-agent',
           ]
-          bad = [c for c in checks if not (out / c).exists()]
+          bad = [c for c in checks if not (root / c).exists()]
           for c in checks:
-              print(('OK  ' if (out / c).exists() else 'MISS'), c)
-          art = out / 'etc/c301/art.bin'
+              print(('OK  ' if (root / c).exists() else 'MISS'), c)
+          # 开机自启软链（rc.d/S*c301-artfix）
+          enable = list((root / 'etc/rc.d').glob('S*c301-artfix')) if (root / 'etc/rc.d').exists() else []
+          print(('OK  ' if enable else 'MISS'), 'etc/rc.d 自启软链', [p.name for p in enable])
+          if not enable:
+              bad.append('c301-artfix 未开机自启')
+          art = root / 'etc/c301/art.bin'
           if art.exists():
               h = hashlib.sha256(art.read_bytes()).hexdigest()
-              print('art.bin sha256', h)
+              print('art.bin size', art.stat().st_size, 'sha256', h)
               if h != 'a2d8a5b7109b2a54e1098712b9f82c6719b1d9c46f260845cde8fdf88a8da4cd':
                   bad.append('art.bin sha256 mismatch')
-          wl = (out / 'etc/config/wireless').read_text()
+          wl = (root / 'etc/config/wireless').read_text()
           for k in ('FanchmWrt', 'FanchmWrt_5G', '18100000.wmac', 'pci0000:00/0000:00:00.0', 'psk2'):
               ok = k in wl
               print(('OK  ' if ok else 'MISS'), 'wireless:', k)
               if not ok:
                   bad.append('wireless:' + k)
+          mani = (d / 'openwrt-ath79-generic-qihoo_c301.manifest').read_text()
+          for k in ('luci-app-opassistant-relay', 'mtd -', 'luci-app-ksmbd', 'luci-app-p910nd', 'luci-app-wifischedule', 'luci-app-commands'):
+              ok = k in mani
+              print(('OK  ' if ok else 'MISS'), 'manifest:', k)
+              if not ok:
+                  bad.append('manifest:' + k)
+          if 'luci-app-fwx-record' in mani:
+              bad.append('manifest 仍含 luci-app-fwx-record')
           if bad:
               sys.exit('IMAGE CHECK FAILED: ' + ', '.join(bad))
           print('IMAGE CHECK PASSED')
