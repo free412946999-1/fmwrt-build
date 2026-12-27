@@ -1,0 +1,198 @@
+name: Build Skyworth SK-D847N FanchmWrt
+
+# 只手动触发：推送本文件不会自动开编
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "ZWRT 源码分支 (fxfall/ZWRT)"
+        required: false
+        default: "next"
+        type: string
+      with_fwx:
+        description: "是否叠加 FanchmWrt fwx/fwxd 上网审计套件（默认不带，参考 C301 精简版）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sk-d847n
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: FanchmWrt - Skyworth SK-D847N (ZX279133 / MT7916)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build recipe
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules \
+            /opt/google /opt/microsoft /usr/lib/llvm-18 /usr/local/aws-cli 2>/dev/null || true
+          sudo apt-get clean
+          echo "== after =="; df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential bzip2 diffutils findutils flex bison gawk gettext git grep jq \
+            libc6-dev libelf-dev libncurses-dev libssl-dev zlib1g-dev make patch perl \
+            python3 python3-setuptools rsync swig time unzip wget xsltproc cpio bc file which
+
+      - name: Clone ZWRT source (fxfall/ZWRT)
+        env:
+          SRC_BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b "$SRC_BRANCH" --single-branch https://github.com/fxfall/ZWRT.git openwrt
+          (cd openwrt && git log -1 --format='ZWRT branch '"$SRC_BRANCH"' commit: %H %ad %s' --date=iso)
+          cp feeds-sk-d847n.conf openwrt/feeds.conf.default
+          # OPAssistant 云中转插件（r25 源码包，随固件编入）
+          tar xzf g100s-relay-r25.tar.gz -C openwrt/package
+          ls -l openwrt/package/luci-app-opassistant-relay
+          echo "== SK-D847N device recipe =="
+          cat openwrt/target/linux/zte/image/boards/community/skyworth_sk-d847n.mk
+
+      - name: Sync FanchmWrt theme (and optional fwx suite)
+        env:
+          WITH_FWX: ${{ inputs.with_fwx }}
+        run: |
+          set -euo pipefail
+          FM_WRT_BRANCH=fanchmwrt-25.12.7
+          if [ "$WITH_FWX" = "true" ]; then
+            SET="package/fcm/fwx package/fcm/fwxd package/fcm/luci-theme-fanchmwrt package/fcm/qosd package/fcm/urlfilterd"
+          else
+            SET="package/fcm/luci-theme-fanchmwrt"
+          fi
+          git clone --depth 1 -b "$FM_WRT_BRANCH" --filter=blob:none --sparse https://github.com/fanchmwrt/fanchmwrt.git /tmp/fmwrt-upstream
+          git -C /tmp/fmwrt-upstream sparse-checkout set $SET
+          mkdir -p openwrt/package/fcm
+          for p in $(ls /tmp/fmwrt-upstream/package/fcm); do
+            rm -rf "openwrt/package/fcm/$p"
+            cp -a "/tmp/fmwrt-upstream/package/fcm/$p" "openwrt/package/fcm/$p"
+          done
+          ls -d openwrt/package/fcm/*
+
+      - name: Update and install feeds
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a || ./scripts/feeds install -a
+          # mosquitto 上游重新打包导致 hash 变化（与 G100S 一致的处理）
+          if [ -f feeds/packages/net/mosquitto/Makefile ]; then
+            sed -i 's|^PKG_HASH:=.*|PKG_HASH:=dc815cbd9f27db2fa7fcb06390f7ec1d65b5300827f4c1c7402e62ce9cfd5660|' feeds/packages/net/mosquitto/Makefile
+            grep -E '^PKG_(VERSION|HASH):=' feeds/packages/net/mosquitto/Makefile || true
+          fi
+
+      - name: Configure target Skyworth SK-D847N (zte/zx279133)
+        run: |
+          set -euo pipefail
+          cd openwrt
+          cp "$GITHUB_WORKSPACE/sk-d847n.config" .config
+          make defconfig
+          echo "== target =="
+          grep -E "^CONFIG_TARGET_zte(_zx279133(_DEVICE_skyworth_sk-d847n)?)?=y" .config
+          if ! grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y' .config; then
+            echo "::error::SK-D847N 设备没有被选中"
+            exit 1
+          fi
+          echo "== 关键包检查 =="
+          hard_fail=0
+          for pkg in luci-app-opassistant-relay luci-theme-fanchmwrt curl jsonfilter; do
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+              echo "OK   $pkg"
+            else
+              echo "::error::${pkg} 没有被选中"
+              hard_fail=1
+            fi
+          done
+          for pkg in luci-app-ksmbd luci-app-p910nd luci-app-wifischedule luci-app-commands \
+                     luci-app-zte-pon luci-app-zte-sqm luci-app-zte-iptv; do
+            if grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then echo "OK   $pkg"; else echo "WARN $pkg 未选中（忽略）"; fi
+          done
+          [ "$hard_fail" = "0" ] || exit 1
+          echo "== total packages: $(grep -cE '^CONFIG_PACKAGE_.*=y' .config) =="
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp .config "$GITHUB_WORKSPACE/dist/sk-d847n.config.resolved"
+
+      - name: Download source tarballs
+        run: |
+          cd openwrt
+          make -j"$(nproc)" download > download.log 2>&1 || {
+            echo "::warning::Parallel download failed, retrying serially"
+            tail -n 40 download.log
+            make -j1 download
+          }
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s > build.log 2>&1 || {
+            echo "::error::Firmware build failed, last 150 log lines:"
+            tail -n 150 build.log
+            cp build.log "$GITHUB_WORKSPACE/dist/build.log" || true
+            exit 1
+          }
+          tail -n 20 build.log
+          ls -lh bin/targets/zte/zx279133/ || true
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f openwrt/build.log ]; then cp openwrt/build.log dist/build.log; fi
+          if [ -f openwrt/.config ]; then cp openwrt/.config dist/sk-d847n.config.resolved; fi
+          if [ -d openwrt/bin/targets/zte/zx279133 ]; then
+            cp openwrt/bin/targets/zte/zx279133/*d847n* dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/zte/zx279133/*.itb dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/zte/zx279133/sha256sums dist/ 2>/dev/null || true
+            cp openwrt/bin/targets/zte/zx279133/*.manifest dist/ 2>/dev/null || true
+          fi
+          if [ -d openwrt/bin/packages ]; then
+            find openwrt/bin/packages -name 'luci-app-opassistant-relay*.apk' -exec cp {} dist/ \; 2>/dev/null || true
+          fi
+          echo "== dist =="; ls -lh dist || true
+
+      - name: Upload workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmwrt-sk-d847n-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sk-d847n-zwrt-25.12
+          name: FanchmWrt - Skyworth SK-D847N (ZX279133 / MT7916)
+          body: |
+            Skyworth SK-D847N（中国移动 10G PON 光猫，ZXIC ZX279133 + MT7916AN Wi-Fi 6，vid=2/TDY09，zxboot 32M FIT conf@133 + 196M UBI）的 FanchmWrt 固件，由 GitHub Actions 自动编译。
+
+            - 源码：`fxfall/ZWRT` 分支 `next`（Heroicus ZWRT，含 `target/linux/zte/zx279133` 与社区机型 `skyworth_sk-d847n`）
+            - 目标：`zte/zx279133`，设备 `skyworth_sk-d847n`（DTS `zx279133-skyworth-sk-d847n`，DTS config `conf@133`）
+            - 配置策略参考 C301 精简版：不带上网审计（fwx/fwxd 默认不编），保留 FanchmWrt 主题，随固件编入 `luci-app-opassistant-relay`（r25）
+            - feeds：`feeds-sk-d847n.conf`（immortalwrt/packages、fxfall/luci、openwrt routing/telephony 锁定 commit，另加 fanchmwrt-packages）
+            - 构建编号：#${{ github.run_number }}
+            - 工作流运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            ## 刷写提示
+            - 原厂 zxboot：按住复位进 U-Boot 网页，或在原厂系统开 telnet 后 `sysupgrade -n <sysupgrade.bin>`
+            - 已在 OpenWrt/FanchmWrt：LuCI → 系统 → 备份/升级（跨版本不要保留配置）
+            - 刷机前务必备份原厂闪存（含 wlan/caldata 校准分区），并准备 TTL 救砖
+          files: |
+            dist/*d847n*
+            dist/*.itb
+            dist/luci-app-opassistant-relay*
+            dist/sha256sums
